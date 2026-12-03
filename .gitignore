@@ -1,0 +1,7 @@
+.scratch/
+node_modules/
+*.tgz
+coverage/
+HANDOFF.md
+PLAN.md
+docs/plans/

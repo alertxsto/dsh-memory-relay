@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-memory
+      name: '@alertxsto/dsh-memory-relay'
+      config:
+        reviewEnabled: false
+        reviewMode: manual

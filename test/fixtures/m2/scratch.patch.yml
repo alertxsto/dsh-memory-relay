@@ -1,0 +1,5 @@
+# The fixture creates direct Agents, without a preset-scoped filesystem provider.
+- id: skill-filesystem
+  disabled: false
+- id: session-title-llm
+  disabled: true

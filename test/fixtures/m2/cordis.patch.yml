@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-memory-m2-fixture
+      name: '@local/dsh-memory-m2-fixture'

@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-memory
+      name: '@local/dsh-memory-m0'
+      config:
+        reviewEnabled: false
