@@ -17,20 +17,24 @@ Memory is two plain Markdown files per profile. A live Agent reads a frozen snap
 
 ## Install
 
-The package is currently `private`, so it installs from a local tarball, not from the npm registry. The tarball's `yaml` dependency still resolves through your configured package registry (or an offline cache).
+Not yet published to npm. Install from the GitHub release tarball, or build a local tarball from this checkout. Either way the `yaml` dependency resolves through your configured package registry (or an offline cache).
 
 ```sh
-cd /path/to/dsh-memory
-npm install && npm run build
-mkdir -p .scratch/pack
-npm_config_cache=.scratch/npm-cache npm pack --pack-destination .scratch/pack
-
 dsh --profile memory-try --from-default-profile web --dump-config
-dsh plugin --profile memory-try add "file:$PWD/.scratch/pack/alertxsto-dsh-memory-relay-1.0.0.tgz"
+dsh plugin --profile memory-try add https://github.com/alertxsto/dsh-memory-relay/releases/download/v1.0.0/alertxsto-dsh-memory-relay-1.0.0.tgz
 dsh --profile memory-try --host 127.0.0.1 --port 0 --no-open
 ```
 
-Open the loopback URL the last command prints, enable **DSH Memory Relay** under **Settings → Plugins**, then open **Settings → Memory**.
+To install from source instead:
+
+```sh
+npm install && npm run build
+mkdir -p .scratch/pack
+npm_config_cache=.scratch/npm-cache npm pack --pack-destination .scratch/pack
+dsh plugin --profile memory-try add "file:$PWD/.scratch/pack/alertxsto-dsh-memory-relay-1.0.0.tgz"
+```
+
+Open the loopback URL the first block prints, enable **DSH Memory Relay** under **Settings → Plugins**, then open **Settings → Memory**.
 
 To install into the profile you already use, replace `memory-try` with that profile name and restart it. Installing into a live profile changes what runs on your next session; memory files stay on disk if you uninstall.
 
