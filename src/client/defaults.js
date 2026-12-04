@@ -14,33 +14,40 @@ export const DEFAULTS = Object.freeze({
   writeApproval: false,
   securityScan: true,
   reviewEnabled: false,
-  reviewMode: 'manual',
+  reviewMode: 'automatic',
   reviewProvider: '',
   reviewModel: '',
+  reviewRoute: 'fixed',
+  reviewMemoryNudgeTurns: 10,
+  reviewSkillNudgeTurns: 10,
+  reviewMaxToolCalls: 8,
+  reviewMaxSteps: 12,
+  reviewMaxSeedBytes: 256 * 1024,
   reviewExcludedSessionIds: Object.freeze([]),
   reviewReasoningEffort: '',
-  reviewMaxTranscriptChars: 24000,
-  reviewMaxOutputTokens: 1800,
-  reviewAuthorMaxOutputTokens: 4000,
-  reviewTimeoutMs: 90000,
+  reviewMaxOutputTokens: 8000,
+  reviewTimeoutMs: 180000,
   reviewSkillsEnabled: false,
   reviewCooldownTurns: 0,
   reviewNotify: 'on',
   maxPending: 20,
-  reviewMinChars: 120,
 });
+
+export const REVIEW_CONSENT_VERSION = 'full-transcript-v1';
 
 /** Integer bounds enforced by the Host schema. */
 export const BOUNDS = Object.freeze({
   memoryCharLimit: Object.freeze([400, 20000]),
   userCharLimit: Object.freeze([300, 12000]),
   maxPending: Object.freeze([1, 200]),
-  reviewMaxTranscriptChars: Object.freeze([2000, 200000]),
+  reviewMemoryNudgeTurns: Object.freeze([0, 1000]),
+  reviewSkillNudgeTurns: Object.freeze([0, 1000]),
+  reviewMaxToolCalls: Object.freeze([1, 100]),
+  reviewMaxSteps: Object.freeze([1, 100]),
+  reviewMaxSeedBytes: Object.freeze([1, 4 * 1024 * 1024]),
   reviewMaxOutputTokens: Object.freeze([256, 8000]),
-  reviewAuthorMaxOutputTokens: Object.freeze([256, 16000]),
   reviewTimeoutMs: Object.freeze([5000, 600000]),
   reviewCooldownTurns: Object.freeze([0, 1000]),
-  reviewMinChars: Object.freeze([0, 10000]),
 });
 
 /** Locale keys naming each editable numeric field. */
@@ -48,12 +55,14 @@ export const FIELD_LABELS = Object.freeze({
   memoryCharLimit: 'memorySettings.charLimit',
   userCharLimit: 'profileSettings.charLimit',
   maxPending: 'memorySettings.maxPending',
-  reviewMaxTranscriptChars: 'review.maxTranscriptChars',
+  reviewMemoryNudgeTurns: 'review.memoryNudgeTurns',
+  reviewSkillNudgeTurns: 'review.skillNudgeTurns',
+  reviewMaxToolCalls: 'review.maxToolCalls',
+  reviewMaxSteps: 'review.maxSteps',
+  reviewMaxSeedBytes: 'review.maxSeedBytes',
   reviewMaxOutputTokens: 'review.maxOutputTokens',
-  reviewAuthorMaxOutputTokens: 'review.authorMaxOutputTokens',
   reviewTimeoutMs: 'review.timeoutMs',
   reviewCooldownTurns: 'review.cooldownTurns',
-  reviewMinChars: 'review.minChars',
 });
 
 /**
@@ -123,32 +132,38 @@ export function projectReview(value) {
   const excluded = Array.isArray(value?.reviewExcludedSessionIds)
     ? value.reviewExcludedSessionIds.filter((id) => typeof id === 'string')
     : DEFAULTS.reviewExcludedSessionIds;
+  const saved = savedReviewRoute(value);
   return {
     reviewEnabled: boolValue(value?.reviewEnabled, DEFAULTS.reviewEnabled),
-    reviewMode: enumValue(value?.reviewMode, ['manual', 'automatic'], DEFAULTS.reviewMode),
+    reviewMode: enumValue(value?.reviewMode, ['manual', 'automatic'], 'automatic'),
+    reviewRoute: value?.reviewRouteChosen === true || (saved.reviewProvider && saved.reviewModel)
+      ? saved.reviewRoute
+      : 'session',
     reviewProvider: stringValue(value?.reviewProvider, DEFAULTS.reviewProvider),
     reviewModel: stringValue(value?.reviewModel, DEFAULTS.reviewModel),
     reviewExcludedText: excluded.join('\n'),
     reviewReasoningEffort: stringValue(value?.reviewReasoningEffort, DEFAULTS.reviewReasoningEffort),
     reviewSkillsEnabled: boolValue(value?.reviewSkillsEnabled, DEFAULTS.reviewSkillsEnabled),
     reviewNotify: enumValue(value?.reviewNotify, ['off', 'on', 'verbose'], DEFAULTS.reviewNotify),
-    reviewMaxTranscriptChars: String(numberValue(value?.reviewMaxTranscriptChars, DEFAULTS.reviewMaxTranscriptChars)),
+    reviewMemoryNudgeTurns: String(numberValue(value?.reviewMemoryNudgeTurns, DEFAULTS.reviewMemoryNudgeTurns)),
+    reviewSkillNudgeTurns: String(numberValue(value?.reviewSkillNudgeTurns, DEFAULTS.reviewSkillNudgeTurns)),
+    reviewMaxToolCalls: String(numberValue(value?.reviewMaxToolCalls, DEFAULTS.reviewMaxToolCalls)),
+    reviewMaxSteps: String(numberValue(value?.reviewMaxSteps, DEFAULTS.reviewMaxSteps)),
+    reviewMaxSeedBytes: String(numberValue(value?.reviewMaxSeedBytes, DEFAULTS.reviewMaxSeedBytes)),
     reviewMaxOutputTokens: String(numberValue(value?.reviewMaxOutputTokens, DEFAULTS.reviewMaxOutputTokens)),
-    reviewAuthorMaxOutputTokens: String(numberValue(value?.reviewAuthorMaxOutputTokens, DEFAULTS.reviewAuthorMaxOutputTokens)),
     reviewTimeoutMs: String(numberValue(value?.reviewTimeoutMs, DEFAULTS.reviewTimeoutMs)),
     reviewCooldownTurns: String(numberValue(value?.reviewCooldownTurns, DEFAULTS.reviewCooldownTurns)),
-    reviewMinChars: String(numberValue(value?.reviewMinChars, DEFAULTS.reviewMinChars)),
   };
 }
 
 /**
  * Project the saved ConfigForm value into the values the Run-now action uses.
  * @param {Record<string, unknown>} value
- * @returns {{reviewEnabled: boolean, reviewMode: string, reviewProvider: string, reviewModel: string}}
  */
 export function savedReviewRoute(value) {
   return {
-    reviewEnabled: boolValue(value?.reviewEnabled, DEFAULTS.reviewEnabled),
+    reviewEnabled: value?.reviewEnabled === true && value?.reviewConsentVersion === REVIEW_CONSENT_VERSION,
+    reviewRoute: enumValue(value?.reviewRoute, ['session', 'fixed'], DEFAULTS.reviewRoute),
     reviewMode: enumValue(value?.reviewMode, ['manual', 'automatic'], DEFAULTS.reviewMode),
     reviewProvider: stringValue(value?.reviewProvider, DEFAULTS.reviewProvider).trim(),
     reviewModel: stringValue(value?.reviewModel, DEFAULTS.reviewModel).trim(),
