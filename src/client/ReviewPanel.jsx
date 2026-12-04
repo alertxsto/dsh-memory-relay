@@ -8,19 +8,22 @@
 import { useEffect, useId, useState } from 'react';
 import { errorText } from './api.js';
 import {
-  BOUNDS, FIELD_LABELS, configGate, inBounds, parseExcludedIds, parseInteger, projectReview, savedReviewRoute,
+  BOUNDS, FIELD_LABELS, cacheChoices, configGate, inBounds, parseExcludedIds, parseInteger, projectReview,
+  reviewConsentVersion, savedReviewRoute,
 } from './defaults.js';
 import { formatDateTime, formatNumber, relativeTime, reviewTotals } from './format.js';
 import { useConfigDraft } from './hooks.js';
 import { Alert, CheckRow, NumberField, RadioGroup, SavedStatus, SwitchControl } from './primitives.jsx';
 
 const REVIEW_NUMBERS = Object.freeze([
-  'reviewMaxTranscriptChars',
+  'reviewMemoryNudgeTurns',
+  'reviewSkillNudgeTurns',
+  'reviewMaxToolCalls',
+  'reviewMaxSteps',
+  'reviewMaxSeedBytes',
   'reviewMaxOutputTokens',
-  'reviewAuthorMaxOutputTokens',
   'reviewTimeoutMs',
   'reviewCooldownTurns',
-  'reviewMinChars',
 ]);
 
 const REVIEW_ERROR_KEYS = Object.freeze({
@@ -31,6 +34,13 @@ const REVIEW_ERROR_KEYS = Object.freeze({
   CANCELLED: 'review.error.CANCELLED',
   INVALID_OUTPUT: 'review.error.INVALID_OUTPUT',
   UNAVAILABLE: 'review.error.UNAVAILABLE',
+  NO_ROUTE: 'review.error.NO_ROUTE',
+  NO_SEED: 'review.error.NO_SEED',
+  SEED_TOO_LARGE: 'review.error.SEED_TOO_LARGE',
+  CREATE_FAILED: 'review.error.CREATE_FAILED',
+  SESSION_QUERY_UNAVAILABLE: 'review.error.SESSION_QUERY_UNAVAILABLE',
+  AGENTS_UNAVAILABLE: 'review.error.AGENTS_UNAVAILABLE',
+  ROUTE_CHANGED: 'review.error.ROUTE_CHANGED',
 });
 
 /** @param {Function} t @param {string} code */
@@ -94,6 +104,11 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
     ? state.review
     : null;
   const eligible = reviewState !== null && Array.isArray(reviewState.eligible) ? reviewState.eligible : [];
+  const progress = reviewState?.progress;
+  const active = reviewState?.active === true || progress != null;
+  const route = savedReviewRoute(formSnapshot?.value);
+  const pollMs = active || queued ? 1_000
+    : route.reviewEnabled && route.reviewMode === 'automatic' && reviewState?.available ? 5_000 : 0;
   const eligibleKey = eligible.map((entry) => entry.sessionId + ':' + String(entry.turn)).join('|');
 
   useEffect(() => {
@@ -113,12 +128,15 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
 
   useEffect(() => {
     if (!queued) return undefined;
-    const timer = setTimeout(() => {
-      setQueued(false);
-      void api.refresh({ silent: true });
-    }, 3_000);
+    const timer = setTimeout(() => { setQueued(false); }, 3_000);
     return () => { clearTimeout(timer); };
-  }, [queued, api]);
+  }, [queued]);
+
+  useEffect(() => {
+    if (!pollMs) return undefined;
+    const timer = setInterval(() => { void api.refresh({ silent: true }); }, pollMs);
+    return () => { clearInterval(timer); };
+  }, [pollMs, api]);
 
   if (gate !== null || draft === null || base === null) {
     return (
@@ -128,11 +146,12 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
     );
   }
 
-  const route = savedReviewRoute(formSnapshot.value);
   const provider = draft.reviewProvider.trim();
   const model = draft.reviewModel.trim();
-  const savedProvider = route.reviewProvider;
-  const savedModel = route.reviewModel;
+  const fixed = draft.reviewRoute === 'fixed';
+  const destination = fixed
+    ? (provider && model ? `${provider}/${model}` : t('review.routeEmpty'))
+    : t('review.route.session');
 
   const errors = {};
   const parsedNumbers = {};
@@ -150,11 +169,7 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
   }
   const exclusions = parseExcludedIds(draft.reviewExcludedText);
   if (exclusions.error) errors.reviewExcludedSessionIds = t('review.invalid.ids');
-  if (parsedNumbers.reviewMinChars !== null && parsedNumbers.reviewMaxTranscriptChars !== null
-    && parsedNumbers.reviewMinChars > parsedNumbers.reviewMaxTranscriptChars) {
-    errors.reviewMinChars = t('review.invalid.minMax');
-  }
-  if (draft.reviewEnabled && (provider.length === 0 || model.length === 0)) {
+  if (draft.reviewEnabled && fixed && (!provider || !model)) {
     errors.reviewProvider = t('review.invalid.route');
     errors.reviewModel = t('review.invalid.route');
   }
@@ -163,7 +178,15 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
   const ops = [];
   const addOp = (field, value) => { ops.push({ op: 'set', path: [field], value }); };
   if (draft.reviewEnabled !== base.reviewEnabled) addOp('reviewEnabled', draft.reviewEnabled);
-  if (draft.reviewMode !== base.reviewMode) addOp('reviewMode', draft.reviewMode);
+  if (draft.reviewMode !== base.reviewMode || (draft.reviewEnabled && draft.reviewMode !== route.reviewMode)) {
+    addOp('reviewMode', draft.reviewMode);
+  }
+  if (draft.reviewRoute !== base.reviewRoute
+    || (draft.reviewEnabled && formSnapshot.value.reviewRouteChosen !== true)) {
+    addOp('reviewRoute', draft.reviewRoute);
+    addOp('reviewRouteChosen', true);
+  }
+  if (draft.reviewCache !== base.reviewCache) addOp('reviewCache', draft.reviewCache);
   if (provider !== base.reviewProvider.trim()) addOp('reviewProvider', provider);
   if (model !== base.reviewModel.trim()) addOp('reviewModel', model);
   if (draft.reviewReasoningEffort.trim() !== base.reviewReasoningEffort.trim()) {
@@ -180,21 +203,29 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
   }
   if (draft.reviewNotify !== base.reviewNotify) addOp('reviewNotify', draft.reviewNotify);
 
-  const needsConsent = draft.reviewEnabled
-    && (base.reviewEnabled !== true || provider !== savedProvider || model !== savedModel);
-  const consentKey = provider + '\u0000' + model;
+  const consentVersion = reviewConsentVersion(draft.reviewCache);
+  const consentCurrent = (formSnapshot.value.reviewConsentVersion ?? '') === consentVersion;
+  const needsConsent = (draft.reviewEnabled || draft.reviewCache === 'warm')
+    && (!consentCurrent
+      || draft.reviewCache !== route.reviewCache
+      || draft.reviewRoute !== route.reviewRoute
+      || (draft.reviewEnabled && !route.reviewEnabled)
+      || (fixed && (provider !== route.reviewProvider || model !== route.reviewModel)));
+  const consentKey = JSON.stringify([draft.reviewCache, draft.reviewRoute, fixed ? provider : '', fixed ? model : '']);
+  if (needsConsent) addOp('reviewConsentVersion', consentVersion);
   const consentOk = !needsConsent || consentFor === consentKey;
   const invalid = Object.keys(errors).length > 0;
   const dirty = ops.length > 0;
 
   const runReasons = [];
   if (route.reviewEnabled !== true) runReasons.push('review.runDisabled.reviewOff');
-  if (savedProvider.length === 0 || savedModel.length === 0) runReasons.push('review.runDisabled.routeMissing');
+  if (route.reviewRoute === 'fixed' && (!route.reviewProvider || !route.reviewModel)) {
+    runReasons.push('review.runDisabled.routeMissing');
+  }
   if (reviewState === null || reviewState.available !== true) runReasons.push('review.runDisabled.unavailable');
   if (eligible.length === 0) runReasons.push('review.runDisabled.noEligible');
-  if (reviewState !== null && reviewState.active === true) runReasons.push('review.runDisabled.busy');
-  if (route.reviewMode !== 'manual' && route.reviewMode !== 'automatic') runReasons.push('review.runDisabled.unavailable');
-  const canRun = runReasons.length === 0 && runBusy === false;
+  if (active || queued) runReasons.push('review.runDisabled.busy');
+  const canRun = runReasons.length === 0 && !runBusy;
   const effectiveSession = eligible.some((entry) => entry.sessionId === selected)
     ? selected
     : (eligible[0]?.sessionId ?? '');
@@ -247,11 +278,11 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
     hint: draft.reviewNotify === value ? t('review.notify.' + value + 'Hint') : undefined,
   }));
   const recent = reviewState !== null && Array.isArray(reviewState.recent) ? reviewState.recent : [];
-  const active = reviewState !== null && reviewState.active === true;
+  const debug = Object.entries(reviewState?.debug ?? {});
 
   return (
     <div className="dm-panel">
-      <Alert tone="info">{t('review.intro')}</Alert>
+      {!route.reviewEnabled && <Alert tone="info">{t('review.intro')}</Alert>}
 
       <section className="dm-card">
         <SwitchControl
@@ -262,6 +293,32 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
           onChange={(checked) => { setDraft({ ...draft, reviewEnabled: checked }); setSaved(false); }}
         />
 
+        <RadioGroup
+          legend={t('review.route')}
+          value={draft.reviewRoute}
+          options={['session', 'fixed'].map((value) => ({ value, label: t('review.route.' + value) }))}
+          disabled={busy}
+          onChange={(value) => {
+            setDraft({ ...draft, reviewRoute: value, reviewCache: value === 'fixed' ? 'safe' : draft.reviewCache });
+            setConsentFor(null);
+            setSaved(false);
+          }}
+        />
+
+        <RadioGroup
+          legend={t('review.cache')}
+          value={draft.reviewCache}
+          options={cacheChoices(draft.reviewRoute).map((choice) => ({
+            value: choice.value,
+            label: t('review.cache.' + choice.value),
+            hint: draft.reviewCache === choice.value ? t('review.cache.' + choice.value + 'Hint') : undefined,
+            disabled: choice.disabled,
+          }))}
+          disabled={busy}
+          onChange={(value) => { setDraft({ ...draft, reviewCache: value }); setConsentFor(null); setSaved(false); }}
+        />
+        {fixed ? <p className="dm-hint">{t('review.cache.warmFixed')}</p> : null}
+        {fixed && <>
         <div className="dm-fieldGrid">
           <TextField
             label={t('review.provider')}
@@ -282,20 +339,7 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
             onChange={(value) => { setDraft({ ...draft, reviewModel: value }); setSaved(false); }}
           />
         </div>
-        <p className="dm-hint">
-          {provider.length > 0 && model.length > 0
-            ? t('review.destination', { provider, model })
-            : t('review.routeEmpty')}
-        </p>
-
-        <RadioGroup
-          legend={t('review.mode')}
-          value={draft.reviewMode}
-          options={modeOptions}
-          disabled={busy}
-          onChange={(value) => { setDraft({ ...draft, reviewMode: value }); setSaved(false); }}
-        />
-
+        <p className="dm-hint">{t('review.destination', { destination })}</p>
         <TextField
           label={t('review.reasoningEffort')}
           value={draft.reviewReasoningEffort}
@@ -304,6 +348,15 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
           onChange={(value) => { setDraft({ ...draft, reviewReasoningEffort: value }); setSaved(false); }}
         />
         <p className="dm-hint">{t('review.reasoningEffortHint')}</p>
+        </>}
+
+        <RadioGroup
+          legend={t('review.mode')}
+          value={draft.reviewMode}
+          options={modeOptions}
+          disabled={busy}
+          onChange={(value) => { setDraft({ ...draft, reviewMode: value }); setSaved(false); }}
+        />
 
         <SwitchControl
           label={t('review.skills')}
@@ -326,17 +379,30 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
 
       <section className="dm-card">
         <h3 className="dm-cardTitle">{t('review.privacy.title')}</h3>
-        <p className="dm-hint">{t('review.privacyConsent', {
-          provider: provider.length > 0 ? provider : '…',
-          model: model.length > 0 ? model : '…',
-        })}</p>
-        <ul className="dm-plainList">
-          <li>{t('review.privacy.digest')}</li>
-          <li>{t('review.privacy.memory')}</li>
-          <li>{t('review.privacy.catalog')}</li>
-        </ul>
-        <p className="dm-hint">{t('review.privacy.omitted')}</p>
+        <p className="dm-hint">{t('review.privacyConsent', { destination })}</p>
+        {draft.reviewCache === 'warm'
+          ? (
+            <>
+              <ul className="dm-plainList">
+                <li>{t('review.privacy.warmTranscript')}</li>
+                <li>{t('review.privacy.warmSecrets')}</li>
+              </ul>
+              <p className="dm-hint">{t('review.privacy.warmPersisted')}</p>
+            </>
+          )
+          : (
+            <>
+              <ul className="dm-plainList">
+                <li>{t('review.privacy.transcript')}</li>
+                <li>{t('review.privacy.memory')}</li>
+                <li>{t('review.privacy.catalog')}</li>
+              </ul>
+              <p className="dm-hint">{t('review.privacy.omitted')}</p>
+              <p className="dm-hint">{t('review.privacy.persisted')}</p>
+            </>
+          )}
         <p className="dm-hint">{t('review.privacy.retention')}</p>
+        <p className="dm-hint">{t('review.privacy.redaction')}</p>
         <p className="dm-hint">{t('review.privacy.remote')}</p>
         <p className="dm-hint">{t('review.privacy.skills')}</p>
         {needsConsent
@@ -346,14 +412,15 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
               disabled={busy}
               onChange={(checked) => { setConsentFor(checked ? consentKey : null); }}
             >
-              {t('review.consent.checkbox', {
-                provider: provider.length > 0 ? provider : '…',
-                model: model.length > 0 ? model : '…',
-              })}
+              {draft.reviewCache === 'warm'
+                ? t('review.consent.warmCheckbox', { destination })
+                : t('review.consent.checkbox', { destination })}
             </CheckRow>
           )
           : null}
-        {needsConsent ? <p className="dm-hint">{t('review.consent.required')}</p> : null}
+        {needsConsent
+          ? <p className="dm-hint">{t(draft.reviewCache === 'warm' ? 'review.consent.warmRequired' : 'review.consent.required')}</p>
+          : null}
       </section>
 
       <section className="dm-card">
@@ -382,6 +449,7 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
 
       <section className="dm-card">
         <h3 className="dm-cardTitle">{t('review.limits')}</h3>
+        <p className="dm-hint">{t('review.cadenceHint')}</p>
         <div className="dm-fieldGrid">
           {REVIEW_NUMBERS.map((field) => (
             <NumberField
@@ -422,6 +490,21 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
 
       <section className="dm-card">
         <h3 className="dm-cardTitle">{t('review.eligible')}</h3>
+        {route.reviewEnabled && route.reviewMode === 'manual'
+          && <Alert tone="info">{t('review.manualBanner', {
+            destination: route.reviewRoute === 'session' ? t('review.route.session') : `${route.reviewProvider}/${route.reviewModel}`,
+          })}</Alert>}
+        {reviewState?.available === false && reviewState.availableReason
+          && <p className="dm-hint">{reviewErrorLabel(t, reviewState.availableReason)}</p>}
+        {progress && <p className="dm-meta" role="status">{t('review.progress', {
+          id: progress.jobId,
+          phase: progress.phase === 'creating' || progress.phase === 'running' ? t('review.phase.' + progress.phase) : progress.phase,
+          calls: formatNumber(progress.toolCalls),
+          budget: formatNumber(progress.budget),
+        })}</p>}
+        {debug.length > 0 && <p className="dm-hint">{t('review.debug', {
+          counts: debug.map(([key, count]) => t('review.skip.' + key) + ': ' + formatNumber(count)).join(' · '),
+        })}</p>}
         {eligible.length > 1
           ? (
             <div className="dm-field">
@@ -488,10 +571,15 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
         <ul className="dm-list">
           {recent.map((record, index) => {
             const totals = reviewTotals(record);
+            const cacheReadTokens = Number.isSafeInteger(record.cacheReadTokens) ? record.cacheReadTokens : 0;
+            const cacheLabel = record.cacheMiss === true
+              ? t('review.cacheMiss')
+              : cacheReadTokens > 0 ? t('review.cacheRead', { tokens: formatNumber(cacheReadTokens) }) : null;
             return (
-              <li className="dm-row" key={(record.ts ?? 'record') + ':' + String(index)}>
+              <li className="dm-row" key={(record.jobId ?? record.ts ?? 'record') + ':' + String(index)}>
                 <div className="dm-rowHead">
                   <span className="dm-chip">{statusLabel(t, record.status)}</span>
+                  {record.result !== null && <span className="dm-meta">{t('review.result.' + record.result)}</span>}
                   {record.ts !== null
                     ? <time className="dm-meta" dateTime={record.ts}>{formatDateTime(record.ts)}</time>
                     : null}
@@ -503,6 +591,10 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
                   <span>{t('review.applied', { n: formatNumber(totals.applied) })}</span>
                   <span aria-hidden="true">·</span>
                   <span>{t('review.staged', { n: formatNumber(totals.staged) })}</span>
+                  {record.toolCalls !== null && <>
+                    <span aria-hidden="true">·</span>
+                    <span>{t('review.toolCalls', { n: formatNumber(record.toolCalls) })}</span>
+                  </>}
                   {record.durationMs !== null
                     ? (
                       <>
@@ -511,9 +603,17 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
                       </>
                     )
                     : null}
+                  {cacheLabel !== null
+                    ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{cacheLabel}</span>
+                      </>
+                    )
+                    : null}
                 </div>
-                {record.error !== null
-                  ? <p className="dm-error" role="status">{reviewErrorLabel(t, record.error)}</p>
+                {(record.error ?? record.reason) !== null
+                  ? <p className="dm-meta">{reviewErrorLabel(t, record.error ?? record.reason)}</p>
                   : null}
               </li>
             );

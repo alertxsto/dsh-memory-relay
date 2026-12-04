@@ -85,7 +85,7 @@ export function NumberField({ label, hint, value, onChange, disabled = false, mi
 }
 
 /**
- * @param {{legend: string, hint?: string, value: string, options: Array<{value: string, label: string, hint?: string}>, disabled?: boolean, onChange: (value: string) => void}} props
+ * @param {{legend: string, hint?: string, value: string, options: Array<{value: string, label: string, hint?: string, disabled?: boolean}>, disabled?: boolean, onChange: (value: string) => void}} props
  */
 export function RadioGroup({ legend, hint, value, options, disabled = false, onChange }) {
   const name = useId();
@@ -100,7 +100,7 @@ export function RadioGroup({ legend, hint, value, options, disabled = false, onC
             name={name}
             value={option.value}
             checked={value === option.value}
-            disabled={disabled}
+            disabled={disabled || option.disabled === true}
             onChange={() => { onChange(option.value); }}
           />
           <span className="dm-radioText">

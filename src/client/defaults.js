@@ -18,6 +18,7 @@ export const DEFAULTS = Object.freeze({
   reviewProvider: '',
   reviewModel: '',
   reviewRoute: 'fixed',
+  reviewCache: 'safe',
   reviewMemoryNudgeTurns: 10,
   reviewSkillNudgeTurns: 10,
   reviewMaxToolCalls: 8,
@@ -33,7 +34,24 @@ export const DEFAULTS = Object.freeze({
   maxPending: 20,
 });
 
-export const REVIEW_CONSENT_VERSION = 'full-transcript-v1';
+export const REVIEW_CONSENT_SAFE = 'full-transcript-v1';
+export const REVIEW_CONSENT_WARM = 'full-transcript-warm-v1';
+/** Kept as an alias for the safe version. */
+export const REVIEW_CONSENT_VERSION = REVIEW_CONSENT_SAFE;
+export const reviewConsentVersion = (cache) => cache === 'warm' ? REVIEW_CONSENT_WARM : REVIEW_CONSENT_SAFE;
+
+/**
+ * Cache choices for the Review tab. Warm requires the session route because a
+ * fixed destination cannot reuse the parent prefix.
+ * @param {string} route
+ * @returns {Array<{value: string, disabled: boolean}>}
+ */
+export function cacheChoices(route) {
+  return [
+    { value: 'safe', disabled: false },
+    { value: 'warm', disabled: route === 'fixed' },
+  ];
+}
 
 /** Integer bounds enforced by the Host schema. */
 export const BOUNDS = Object.freeze({
@@ -139,6 +157,7 @@ export function projectReview(value) {
     reviewRoute: value?.reviewRouteChosen === true || (saved.reviewProvider && saved.reviewModel)
       ? saved.reviewRoute
       : 'session',
+    reviewCache: enumValue(value?.reviewCache, ['safe', 'warm'], DEFAULTS.reviewCache),
     reviewProvider: stringValue(value?.reviewProvider, DEFAULTS.reviewProvider),
     reviewModel: stringValue(value?.reviewModel, DEFAULTS.reviewModel),
     reviewExcludedText: excluded.join('\n'),
@@ -161,8 +180,10 @@ export function projectReview(value) {
  * @param {Record<string, unknown>} value
  */
 export function savedReviewRoute(value) {
+  const reviewCache = enumValue(value?.reviewCache, ['safe', 'warm'], DEFAULTS.reviewCache);
   return {
-    reviewEnabled: value?.reviewEnabled === true && value?.reviewConsentVersion === REVIEW_CONSENT_VERSION,
+    reviewEnabled: value?.reviewEnabled === true && value?.reviewConsentVersion === reviewConsentVersion(reviewCache),
+    reviewCache,
     reviewRoute: enumValue(value?.reviewRoute, ['session', 'fixed'], DEFAULTS.reviewRoute),
     reviewMode: enumValue(value?.reviewMode, ['manual', 'automatic'], DEFAULTS.reviewMode),
     reviewProvider: stringValue(value?.reviewProvider, DEFAULTS.reviewProvider).trim(),

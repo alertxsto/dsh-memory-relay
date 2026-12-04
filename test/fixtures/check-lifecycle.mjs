@@ -29,11 +29,14 @@ async function check(primary, { restart, secondProfile, uninstall }) {
   await write(primary, text);
   const savedMemory = await memory(primary);
   const { id } = await primary.request({ operation: 'create', alias: 'primary' });
-  const turn = marker => primary.request({ operation: 'turn', alias: 'primary', marker });
-  await primary.request({ operation: 'script-review', responses: [JSON.stringify({
-    memory: [{ target: 'memory', action: 'patch', old_text: text, content: 'Synthetic revised entry.' }],
-    skill_candidates: [], summary: 'Synthetic lifecycle review',
-  })] });
+  const { id: queuedId } = await primary.request({ operation: 'create', alias: 'fresh' });
+  const turn = (marker, alias = 'primary') => primary.request({ operation: 'turn', alias, marker });
+  await primary.request({ operation: 'script-review', responses: [
+    { name: 'memory', args: { target: 'memory', operations: [
+      { action: 'patch', old_text: text, content: 'Synthetic revised entry.' },
+    ] } },
+    'Nothing else to save',
+  ] });
   assert.equal((await turn('M2 lifecycle review evidence')).reason, 'completed');
   assert.equal((await api(primary, 'review', { sessionId: id })).status, 202);
   let before;
@@ -47,10 +50,11 @@ async function check(primary, { restart, secondProfile, uninstall }) {
   assert.equal(before.pending.length, 1);
   const savedLog = await log(primary);
   assert.equal(JSON.parse(savedLog.trim()).sessionId, id);
-  await primary.request({ operation: 'script-review', responses: [null, JSON.stringify({
-    memory: [{ target: 'memory', action: 'add', content: 'This queued result must never run.' }],
-    skill_candidates: [], summary: 'Queued restart check',
-  })] });
+  await primary.request({ operation: 'script-review', responses: [
+    null, { name: 'memory', args: { target: 'memory', operations: [
+      { action: 'add', content: 'This queued result must never run.' },
+    ] } },
+  ] });
   assert.equal((await turn('M2 lifecycle active review evidence')).reason, 'completed');
   assert.equal((await api(primary, 'review', { sessionId: id })).status, 202);
   const started = Date.now() + 5000;
@@ -58,9 +62,12 @@ async function check(primary, { restart, secondProfile, uninstall }) {
     assert.ok(Date.now() < started, 'held review never reached the adapter');
     await delay(40);
   }
-  assert.equal((await turn('M2 lifecycle queued review evidence')).reason, 'completed');
-  assert.equal((await api(primary, 'review', { sessionId: id })).status, 202);
-  assert.equal((await state(primary)).review.active, true);
+  const held = (await primary.request({ operation: 'captured-review' })).captured[0];
+  assert.equal(held.parentSession, id);
+  assert.deepEqual(held.tools, ['memory'], 'skill tools must not be exposed when disabled');
+  assert.equal((await turn('M2 lifecycle queued review evidence', 'fresh')).reason, 'completed');
+  assert.equal((await api(primary, 'review', { sessionId: queuedId })).status, 202);
+  assert.equal((await state(primary)).review.progress?.jobId, held.sessionId);
   assert.equal((await primary.request({ operation: 'captured-review' })).remaining, 1);
 
   const restarted = await restart();
@@ -74,6 +81,9 @@ async function check(primary, { restart, secondProfile, uninstall }) {
   const restartedLog = await log(restarted);
   assert.ok(restartedLog.startsWith(savedLog));
   assert.deepEqual((await restarted.request({ operation: 'captured-review' })).captured, []);
+  assert.deepEqual(await restarted.request({ operation: 'review-session', reviewId: held.sessionId }), {
+    live: false, persisted: true, parentSession: id, containsLateEvent: false,
+  });
   console.log('A18: persisted data survived; held and queued reviews did not replay after restart.');
 
   const secondary = await secondProfile();
@@ -97,7 +107,8 @@ async function check(primary, { restart, secondProfile, uninstall }) {
 
 try {
   await withScratchWeb(check, { memoryConfig: {
-    reviewEnabled: true, reviewProvider: 'memory-m2-fixture', reviewModel: 'fixture', reviewMode: 'manual', reviewMinChars: 10,
+    reviewEnabled: true, reviewConsentVersion: 'full-transcript-v1', reviewMode: 'manual',
+    reviewProvider: 'memory-m2-fixture', reviewModel: 'fixture',
   } });
 } catch (error) {
   console.error(redact(error.stack ?? String(error)));

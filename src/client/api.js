@@ -136,6 +136,15 @@ function safeText(value) {
   return typeof value === 'string' ? value : '';
 }
 
+const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const reviewCode = (value) => typeof value === 'string' && /^(?:[A-Z][A-Z0-9_]*|[a-z]+(?:-[a-z]+)+)$/.test(value)
+  && value.length <= 64 ? value : null;
+const reviewJobId = (value) => typeof value === 'string' && /^[\w-]{1,128}$/.test(value) ? value : null;
+const reviewRoute = (value) => value === 'session' || value === 'fixed' ? value : null;
+const reviewCounts = (value) => isRecord(value)
+  ? Object.fromEntries(Object.entries(value).filter(([, count]) => validCount(count)))
+  : {};
+
 /**
  * Read the response body as JSON only when the carrier labels it as JSON and
  * the declared size is bounded.
@@ -290,7 +299,8 @@ export function createMemoryApi() {
 
   /** @param {unknown} value */
   function normalizeReview(value) {
-    const fallback = { enabled: false, available: false, mode: null, model: null, eligible: [], recent: [], active: false };
+    const fallback = { enabled: false, available: false, availableReason: null, mode: null, model: null,
+      route: null, eligible: [], recent: [], active: false, progress: null, debug: {} };
     if (!isRecord(value)) return fallback;
     const eligible = Array.isArray(value.eligible)
       ? value.eligible
@@ -308,14 +318,21 @@ export function createMemoryApi() {
         sessionId: typeof entry.sessionId === 'string' ? entry.sessionId : null,
         turn: Number.isSafeInteger(entry.turn) ? entry.turn : null,
         status: typeof entry.status === 'string' ? entry.status : null,
+        result: ['none', 'memory', 'skill', 'memory+skill'].includes(entry.result) ? entry.result : null,
+        jobId: reviewJobId(entry.jobId),
+        toolCalls: validCount(entry.toolCalls) ? entry.toolCalls : null,
+        reason: reviewCode(entry.reason),
+        route: reviewRoute(entry.route),
         model: isRecord(entry.model) ? {
           provider: safeText(entry.model.provider),
           model: safeText(entry.model.model),
         } : null,
         durationMs: finiteNonNegative(entry.durationMs) ? entry.durationMs : null,
-        applied: isRecord(entry.applied) ? entry.applied : {},
-        staged: isRecord(entry.staged) ? entry.staged : {},
-        error: typeof entry.error === 'string' && /^[A-Z_]+$/.test(entry.error) ? entry.error : null,
+        cacheReadTokens: Number.isSafeInteger(entry.cacheReadTokens) && entry.cacheReadTokens >= 0 ? entry.cacheReadTokens : 0,
+        cacheMiss: entry.cacheMiss === true,
+        applied: reviewCounts(entry.applied),
+        staged: reviewCounts(entry.staged),
+        error: reviewCode(entry.error),
       }))
       : [];
     let model = null;
@@ -326,14 +343,31 @@ export function createMemoryApi() {
     } else if (typeof value.provider === 'string') {
       model = { provider: value.provider, model: '' };
     }
+    const job = value.progress;
+    const jobId = isRecord(job) ? reviewJobId(job.jobId) : null;
+    const progress = jobId && typeof job.phase === 'string' && /^[a-z][a-z-]{0,31}$/.test(job.phase)
+      && validCount(job.toolCalls) && validCount(job.budget)
+      ? { jobId, phase: job.phase, toolCalls: job.toolCalls, budget: job.budget,
+        startedAt: typeof job.startedAt === 'string' && Number.isFinite(Date.parse(job.startedAt)) ? job.startedAt : null }
+      : null;
+    const debug = {};
+    if (isRecord(value.debug)) {
+      for (const key of ['not-root', 'excluded', 'not-due', 'queue-full', 'no-human', 'route-changed']) {
+        if (validCount(value.debug[key])) debug[key] = value.debug[key];
+      }
+    }
     return {
       enabled: value.enabled === true,
       available: value.available === true,
+      availableReason: reviewCode(value.availableReason),
+      route: reviewRoute(value.route),
       mode: value.mode === 'manual' || value.mode === 'automatic' ? value.mode : null,
       model,
       eligible,
       recent,
       active: value.active === true,
+      progress,
+      debug,
     };
   }
 

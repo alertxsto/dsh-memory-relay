@@ -111,13 +111,23 @@ export function relativeTime(t, value, now = Date.now()) {
   return formatDateTime(value);
 }
 
+function sumReviewCounts(counts) {
+  if (!isRecord(counts)) return 0;
+  let total = 0;
+  for (const key of COUNT_KEYS) {
+    const count = counts[key];
+    if (Number.isSafeInteger(count) && count > 0) total += count;
+  }
+  return total;
+}
+
 /**
  * @param {unknown} record - review log record.
  * @returns {{applied: number, staged: number}} totals for a recent run.
  */
 export function reviewTotals(record) {
   return {
-    applied: isRecord(record) ? countOf(record.applied) : 0,
-    staged: isRecord(record) ? countOf(record.staged) : 0,
+    applied: sumReviewCounts(record?.applied),
+    staged: sumReviewCounts(record?.staged),
   };
 }

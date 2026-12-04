@@ -28,7 +28,7 @@ The package ships:
 - **Profile** edits the user store (`USER.md`) and the profile character limit. It also shows read-only activation facts.
 - **Agent memory** edits the agent store (`MEMORY.md`), the agent character limit, the write gate, the security scan switch, and the pending queue cap. The editor is bound to the raw canonical text, including `§` entry separators; the live counter matches the Host's character count. Save is an explicit, revision-fenced commit.
 - **Pending** lists staged changes with an expandable exact diff. Approve applies the change; Reject asks for confirmation and discards it. A conflict is shown inline and the row stays available.
-- **Review** is the explicit opt-in, route, consent, notification, limits, manual-run, and recent-outcome surface. The recent-outcome list and the pool of eligible turns live in the Host process: they reset on a plugin reload or DSH restart, and the rotated `review.jsonl` on disk is not surfaced here.
+- **Review** is the explicit opt-in, route, cache mode, consent, notification, limits, manual-run, and recent-outcome surface. The cache choice is **Safe** (default) or **Warm**; Warm is disabled until the route is the session route. The recent-outcome list and the pool of eligible turns live in the Host process: they reset on a plugin reload or DSH restart, and the rotated `review.jsonl` on disk is not surfaced here.
 
 Every save is fenced with the revision the UI loaded. A changed file produces a conflict instead of a silent rebase; reload and review the current text. The activation flags (`enabled`, `memoryEnabled`, `userEnabled`, `storageDir`) are read-only in the editor and require a plugin reload to change.
 
@@ -61,29 +61,37 @@ Approval matrix, exactly as implemented:
 
 ## Review opt-in and routing
 
-Review is **off by default** and makes no model call until you enable it and save an explicit provider/model route.
+Review is **off by default** (version 1.0.2). Enable it in **Settings → Memory → Review**, choose a route, choose a cache mode, and accept the consent version that belongs to that mode. Consent saved for the old digest review, or for the other cache mode, does not enable the current mode.
 
-- **Manual** mode collects eligible completed turns and waits for **Run review now**; **Automatic** also queues them as they close. The cooldown and queue bounds are enforced by the Host.
-- The route is explicit; there is no fallback to the foreground model. Changing the provider, model, or consent requires saving the new route as one atomic revision-fenced mutation, and the UI asks for fresh consent before enabling or changing the route.
-- Excluded sessions are omitted from collection and from **Run review now**. Excluding a session cancels its queued and active reviews without affecting other sessions. Only root, eligible, completed turns with human input are considered.
-- A turn whose eligible text is shorter than `reviewMinChars` (default 120 code points) produces no review at all, so short exchanges never reach the model and the section keeps reporting no eligible turn.
-- Skill proposals are **off by default** (`reviewSkillsEnabled`). When enabled they are always staged for owner approval; the review never writes or edits a skill directly.
-- A review in progress can outlive the panel. The Run button stays disabled while the Host reports an active review or no eligible turn.
-- Opting out or changing the provider/model cancels affected queued reviews and signals active requests to abort. Cancellation blocks later model calls and writes from those jobs; it cannot withdraw data the provider already received.
+- **Session** uses the parent session's selected provider and model. **Fixed** uses the provider and model you enter. Each job pins its route; a route change cancels queued or active jobs on that route. There is no fallback.
+- **Manual** waits for **Run review now**. **Automatic** reviews after 10 completed human turns for memory and, when skills are enabled, 10 tool calls for skills. Both thresholds are configurable; zero disables that trigger. When both are due, one child handles both. Short turns count toward cadence.
+- Excluded sessions, child sessions, and in-progress turns are not seeded. Opt-out and exclusion cancel affected jobs; starting a new parent turn does not cancel a review already running from a completed prefix.
+- **Safe** (default) keeps the curated, redacted seed, review-scoped skill tools, and a cold cache. **Warm** is opt-in and only valid on the session route; it uses the literal `buildForkSeed` prefix, the parent system prompt and full `tools[]`, and the parent provider/model/reasoning/`maxTokens`, so the provider can reuse the parent's cached prefix.
+- Consent is versioned: `full-transcript-v1` for safe and `full-transcript-warm-v1` for warm. Warm consent covers the literal transcript, attachments, system/developer text, and any secret that passes the scanner. Switching cache mode requires fresh consent.
+- Warm child dispatch is narrowed by a guard to `memory`, `skill_manage`, and the read-only `skill` loader; every other inherited tool stays visible in the schema but is refused. The safe child keeps the scoped `memory`/`skill_*` tools. The global `skill_manage` tool is registered only while review is enabled and stages every create/update for owner approval.
+- Review corrections and skill writes are always proposals; memory additions apply only with the write gate off. A single review may stage at most two skill proposals in either cache mode. Pending identifies the parent session.
+- The panel shows eligible sessions, the cache choice and consent copy, read-only progress, and recent results. Recent warm rows show the cache read count or a miss label; safe rows do not. Reload clears in-process progress and counters; jobs are not resumed.
+
+### Warm cache limits
+
+- Warm is for a live root session with a completed turn; it is not eligible on a fixed route and does not fall back to safe when a parent prefix no longer matches.
+- A parent session created before the plugin (and its global `skill_manage` tool) loaded has a different tool surface; warm reviews for that session miss the cache. Start a new session after enabling review for a clean warm run.
+- A provider that does not report cache usage produces `cacheReadTokens: 0`; the record then has `cacheMiss: true` and keeps its normal `ok`/`partial` result. There is no retry and no second review call.
+- Warm cache reuse is scoped to the same provider/model prefix; it is not a cross-provider or cross-session guarantee.
 
 ## What leaves the Host
 
-When review runs, the following bounded, privacy-filtered material is sent to the configured provider/model:
+When a review runs, its provider receives the curated conversation prefix through the last completed turn, including tool calls and their results. The request includes the review instructions, current memory and usage, and a skill catalog when enabled. The child can read an existing `SKILL.md` before proposing an update, but cannot read support files.
 
-1. A digest of the latest eligible completed turn (user and assistant text only, bounded by `reviewMaxTranscriptChars`, with oldest context dropped first).
-2. Entries from enabled memory stores that pass privacy filtering, plus each such store's enabled flag and usage counters (characters, limit, percent). Revision hashes and record metadata stay local; a store whose entries privacy filtering would alter is omitted entirely.
-3. Sanitized eligible skill names and descriptions when skills are permitted. To author an update, the configured model may also receive the existing `SKILL.md` before owner approval. If that file exceeds the byte limit or would need redaction, the update is skipped. Existing support files are not sent.
+**Safe** sends the curated prefix only: inherited system/developer text is removed, attachments and non-text content are replaced, and recognizable secrets in conversation text, tool arguments, and tool-result metadata are redacted. This is pattern-based best effort, not a guarantee.
 
-The following are omitted: attachments, tool calls/results, reasoning text, system/developer text, disabled stores, and content that privacy filtering would alter. Redaction is heuristic; it reduces obvious secrets but cannot guarantee that every sensitive string is removed.
+**Warm** sends the literal `buildForkSeed` prefix through the last completed turn, including tool calls and their results, attachments, system/developer text, and any secret that passes the scanner. It also inherits the parent's tool schemas (the guard only blocks dispatch). The review prompt with current memory usage and the skill catalog is appended after that prefix. Keep sensitive sessions excluded; enabling review does not exempt its writes from normal store and approval controls.
 
-**Provider retention:** the selected provider processes the request under its own terms and may retain it. This plugin cannot delete or withdraw data a provider has already received. The section shows the destination and repeats this before enabling.
+**Retention:** DSH saves the curated prefix again as a review session linked to its parent. DSH 0.2.2-rc.5 provides no API for this plugin to delete that saved session; opt-out, uninstall, or cancellation does not remove it. The provider may retain data under its own terms. Cancellation cannot withdraw data already sent.
 
-Costs: each review consumes at least one model call, plus up to one parse retry and up to two authoring calls. Limits are bounded by configuration; failures are contained, logged with stable categories, and never written into the conversation transcript.
+The seed cap defaults to 256 KiB; an oversized prefix is skipped without falling back to a digest. A child defaults to 8 tool calls, 12 steps, and a 3-minute deadline. The rotated `review.jsonl` contains structured outcomes and counts, including `cacheReadTokens` and `cacheMiss`, not conversation or model prose.
+
+**Cache proof.** The fake-adapter acceptance fixture captures the parent's last request and the child's first request and compares the system text, the full serialized tool schemas, and the message prefix. An exact prefix records `cacheReadTokens > 0` and `cacheMiss: false`; a drifted prefix records a miss without retrying. The automated fake-adapter proof is green. The procedure for observing real provider cache tokens on a scratch profile is documented in `docs/DELIVERY.md`, and that observed result is still pending the owner's run; no provider run was performed in this tree, and the live `web` profile is never used.
 
 ## Profile isolation and shared skills
 

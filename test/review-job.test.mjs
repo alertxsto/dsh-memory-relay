@@ -1,217 +1,410 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { FileStore, EMPTY_REVISION } from '../lib/core/store.js';
+import { setImmediate, setTimeout } from 'node:timers/promises';
+import { createReview, failureCode } from '../lib/host/review/index.js';
+import { createPromptRenderer } from '../lib/host/prompt.js';
+import { createReviewSources } from '../lib/host/tool.js';
 import { defaults } from '../lib/config.js';
-import { createReview } from '../lib/host/review/index.js';
 
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-function analysis(memory, candidates = []) {
-  return JSON.stringify({ memory, skill_candidates: candidates, summary: 'synthetic' });
-}
-function chunkStream(text) {
-  return (async function* () {
-    yield { type: 'block-start', index: 0, blockType: 'text' };
-    yield { type: 'text-delta', index: 0, text };
-    yield { type: 'block-end', index: 0, block: { type: 'text', text } };
-    yield { type: 'finish', reason: { kind: 'stop' } };
-  })();
-}
-
-async function harness(t, overrides = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-memory-review-'));
-  await chmod(root, 0o700);
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const config = { ...defaults, enabled: true, reviewEnabled: true, reviewProvider: 'fake', reviewModel: 'fixture',
-    reviewMaxTranscriptChars: 24000, reviewMinChars: 20, reviewMode: 'manual', ...overrides };
-  const store = new FileStore(root, () => ({ enabled: true, limit: 3200, scan: true }));
-  const staged = [];
-  const pending = { stageMemory: async proposal => { staged.push(proposal); } };
-  const logs = [];
-  const warnings = [];
-  const calls = [];
-  const llm = { stream(options) { calls.push(options); return chunkStream(typeof options.__text === 'string' ? options.__text : '{}'); } };
-  const session = { id: 'live-session', firstLiveSeq: 0, header: {} };
-  const agents = { get: id => (id === session.id ? { session } : undefined) };
-  const ctx = {
-    get: name => (name === 'llm' ? llm : name === 'agents' ? agents : undefined),
-    logger: { debug() {}, warn(message) { warnings.push(message); } },
+function harness(t, overrides = {}, behavior = {}) {
+  const config = { ...defaults, reviewEnabled: true, reviewConsentVersion: 'full-transcript-v1',
+    reviewProvider: 'fixed-provider', reviewModel: 'fixed-model', ...overrides };
+  const sessions = new Map();
+  const created = [];
+  const children = [];
+  const selections = [];
+  const prompt = { sections: [], suppressed: 0 };
+  const setup = { register: [], restrict: [], guard: [] };
+  const agents = {
+    get: id => sessions.get(id),
+    async create(options) {
+      created.push(options);
+      if (behavior.create) return behavior.create(options);
+      const listeners = {};
+      const state = { reason: { kind: 'completed' } };
+      const prompts = [];
+      const agent = { id: options.sessionId, session: { id: options.sessionId, append() {} },
+        model: { select: value => selections.push(value) },
+        phase: { kind: 'idle', lastTurn: state },
+        prompts, followup(message) { prompts.push(message); },
+        whenIdle: async () => {
+          for (const usage of behavior.usage ?? []) {
+            agent.emit(agent.session, { type: 'assistant/message', data: { usage } });
+          }
+          return state;
+        },
+        cancel() {},
+        emit(session, event) { for (const callback of listeners['session/event'] ?? []) callback(session, event); } };
+      children.push(agent);
+      await options.setup({ tools: {
+        register: definition => setup.register.push(definition),
+        restrict: filter => setup.restrict.push(filter),
+        guard: callback => setup.guard.push(callback),
+      }, systemPrompt: { section: section => prompt.sections.push(section), suppressRuntimeContext: () => { prompt.suppressed++; } },
+      on(name, callback) { (listeners[name] ??= []).push(callback); } }, agent);
+      return { agent, async dispose() {} };
+    },
   };
-  const notifications = { async append(record) { logs.push(record); }, async publish() {} };
-  const review = createReview({ ctx, store, pending, notifications, getConfig: () => config, skills: null });
+  const review = createReview({ ctx: { get: key => key === 'agents' ? agents : key === 'llm' ? behavior.llm : undefined,
+    logger: behavior.logger },
+    sessionQuery: behavior.query ?? { async observeSession(id) {
+      return { events: sessions.get(id).events, [Symbol.dispose]() {} };
+    } },
+    sources: behavior.sources,
+    notifications: behavior.notifications,
+    buildForkSeed: (events, boundary) => events.slice(0, boundary + 1), defineTool: definition => definition,
+    store: { read() { throw new Error('disabled'); } }, getConfig: () => config });
   t.after(() => review.dispose());
-  function emit(turn, human, assistant, reason = 'completed', seq = 1) {
-    review.onEvent(session, { seq: seq++, type: 'turn/start', data: { turn } });
-    if (human !== undefined) review.onEvent(session, { seq: seq++, type: 'user/message', data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: human }] } } });
-    if (assistant !== undefined) review.onEvent(session, { seq: seq++, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: assistant }] } } });
-    review.onEvent(session, { seq: seq++, type: 'turn/end', data: { turn, reason: { kind: reason } } });
+
+  function session(id, header = {}, route = {}) {
+    const selection = route.selection ?? { provider: 'session-provider', model: 'session-model', reasoningEffort: 'high' };
+    const options = route.options ?? { ...selection, maxTokens: 16000 };
+    const config = route.headerConfig ?? { ...selection, maxTokens: 16000 };
+    const parent = { session: { id, header, firstLiveSeq: 0, requestHeader: () => ({ config }) }, events: [], options,
+      model: { current: () => parent.selection }, selection };
+    parent.emit = (type, data) => {
+      const event = { seq: parent.events.length, time: 0, type, data };
+      parent.events.push(event);
+      review.onEvent(parent.session, event);
+    };
+    parent.turn = (turn, { human = true, final = true, toolCalls = 0, reason = 'completed' } = {}) => {
+      parent.emit('turn/start', { turn });
+      if (human) parent.emit('user/message', { turn, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'halo' }] });
+      for (let i = 0; i < toolCalls; i++) parent.emit('tool/call', { turn, arguments: '{}' });
+      if (final) parent.emit('assistant/message', { turn, message: { content: [{ type: 'text', text: 'done' }] } });
+      parent.emit('turn/end', { turn, reason: { kind: reason } });
+    };
+    sessions.set(id, parent);
+    return parent;
   }
-  async function settled() {
-    for (let i = 0; i < 200; i++) { if (logs.length) return logs.at(-1); await wait(5); }
-    throw new Error('review job never settled');
-  }
-  return { root, config, store, staged, logs, warnings, calls, review, session, emit, settled, llm };
+  return { config, review, session, created, children, selections, prompt, setup };
 }
 
-async function runAnalysis(h, text) {
-  h.llm.stream = options => { h.calls.push(options); return chunkStream(text); };
-  await h.review.runNow(h.session.id);
-  return h.settled();
+async function settle(review) {
+  for (let i = 0; i < 10; i++) {
+    await setImmediate();
+    if (!review.status().active) return review.status().recent;
+  }
+  assert.fail('review did not settle');
 }
 
-test('review applies an add-only batch and records durable counts without free text', async (t) => {
-  const h = await harness(t);
-  await h.store.commit('memory', 'Existing synthetic entry.', EMPTY_REVISION);
-  h.emit(1, 'Synthetic human evidence: the build uses pnpm for this repository.', 'Assistant summary '.repeat(10));
-  const record = await runAnalysis(h, analysis([{ target: 'memory', action: 'add', content: 'Build uses pnpm.' }]));
+test('automatic cadence counts short completed human turns and joins due tools at the same boundary', async t => {
+  const { review, session, created } = harness(t, { reviewMode:'automatic', reviewSkillsEnabled:true },
+    { create: async () => { throw new Error('simulated create failure'); } });
+  const parent = session('parent');
+  for (let i = 1; i <= 9; i++) parent.turn(i, { toolCalls:1 });
+  assert.deepEqual(await settle(review), []);
+  parent.turn(10, { toolCalls:1 });
+  const [record] = await settle(review);
+  assert.equal(created.length, 1);
+  assert.equal(record.error, 'CREATE_FAILED');
+  assert.equal(created[0].seed.filter(event => event.type === 'tool/call').length, 10);
+  assert.equal(created[0].seed.at(-1).type, 'turn/end');
+});
+
+test('manual route pins the session model and ignores a still-open parent turn', async t => {
+  const { review, session, created, selections } = harness(t, { reviewRoute:'session' });
+  const parent = session('parent');
+  parent.turn(1);
+  await review.runNow('parent');
+  parent.emit('turn/start', { turn:2 });
+  await settle(review);
+  assert.deepEqual(selections.map(({ provider, model }) => ({ provider, model })), [{ provider:'session-provider', model:'session-model' }]);
+  assert.equal(created[0].seed.at(-1).data.turn, 1);
+  assert.equal(created[0].meta.parentSession, 'parent');
+});
+
+test('route change aborts a pending create and keeps cadence due', async t => {
+  const { review, config, session, created } = harness(t, { reviewMode:'automatic', reviewMemoryNudgeTurns:1 },
+    { create: () => new Promise(() => {}) });
+  const parent = session('parent');
+  parent.turn(1);
+  await setImmediate();
+  assert.equal(created.length, 1);
+  config.reviewModel = 'replacement';
+  review.configChanged();
+  assert.equal((await settle(review))[0].reason, 'ROUTE_CHANGED');
+  parent.turn(2);
+  await setImmediate();
+  assert.equal(created[1].agentOptions.model, 'replacement');
+  assert.equal(review.status().debug['route-changed'], 1);
+});
+
+test('seed too large spends the due cadence without creating a child', async t => {
+  const { review, session, created } = harness(t, { reviewMode:'automatic', reviewMemoryNudgeTurns:2, reviewMaxSeedBytes:1 });
+  const parent = session('parent');
+  parent.turn(1); parent.turn(2);
+  assert.equal((await settle(review))[0].reason, 'SEED_TOO_LARGE');
+  parent.turn(3);
+  assert.equal((await settle(review)).length, 1);
+  assert.equal(created.length, 0);
+});
+
+test('a creation deadline releases the slot even when create ignores its signal', async t => {
+  const { review, session } = harness(t, { reviewTimeoutMs:10 }, { create: () => new Promise(() => {}) });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await setTimeout(20);
+  const [record] = await settle(review);
+  assert.equal(record.error, 'TIMEOUT');
+  assert.equal(review.status().active, false);
+});
+
+test('only a consented, live root with human input and a finished response is eligible', async t => {
+  const { review, config, session } = harness(t, { reviewConsentVersion:'' });
+  const parent = session('parent');
+  parent.turn(1);
+  assert.equal(review.status().enabled, false);
+  await assert.rejects(review.runNow('parent'), { code:'memory/review-disabled' });
+  config.reviewConsentVersion = 'full-transcript-v1';
+  session('child', { origin:'subagent' }).turn(1);
+  parent.turn(2, { human:false });
+  parent.turn(3, { final:false });
+  parent.turn(4, { reason:'aborted' });
+  assert.deepEqual(review.status().eligible, []);
+  parent.turn(5);
+  assert.deepEqual(review.status().eligible.map(entry => entry.turn), [5]);
+  config.reviewExcludedSessionIds = ['parent'];
+  review.configChanged();
+  assert.deepEqual(review.status().eligible, []);
+});
+
+test('manual queue rejects the ninth pending session without hiding its eligible turn', async t => {
+  const { review, session } = harness(t, {}, { create: () => new Promise(() => {}) });
+  for (let i = 0; i <= 9; i++) session('s' + i).turn(1);
+  await review.runNow('s0');
+  for (let i = 1; i <= 8; i++) await review.runNow('s' + i);
+  await assert.rejects(review.runNow('s9'), { code:'memory/queue-full' });
+  assert.deepEqual(review.status().eligible.map(entry => entry.sessionId), ['s9']);
+});
+
+test('failure categories never emit raw provider text', () => {
+  assert.equal(failureCode({ status: 429 }), 'RATE_LIMIT');
+  assert.equal(failureCode({ code: 'memory/conflict' }), 'CONFLICT');
+  assert.equal(failureCode(new Error('secret token sk-live')), 'REVIEW_FAILED');
+});
+
+test('warm setup adopts the parent frozen memory block and keeps the parent prompt surface', async t => {
+  const { review, session, created, children, prompt, setup } = harness(t, { reviewRoute:'session',
+    reviewCache:'warm', reviewConsentVersion:'full-transcript-warm-v1' });
+  const parent = session('parent');
+  parent.emit('turn/start', { turn:1 });
+  parent.emit('user/message', { turn:1, role:'user', source:{ kind:'user' }, content:[{ type:'text', text:'halo' }] });
+  parent.emit('tool/call', { turn:1, name:'lookup', arguments:'{"password":"short"}' });
+  parent.emit('assistant/message', { turn:1, message:{ content:[{ type:'text', text:'done' }] } });
+  parent.emit('turn/end', { turn:1, reason:{ kind:'completed' } });
+  let reads = 0;
+  const render = createPromptRenderer({ read(target) {
+    reads++;
+    return { entries: [target + ' parent note'], usage:{ chars:10, limit:400, percent:2 } };
+  } }, ['memory','user']);
+  const frozen = render(parent);
+  assert.match(frozen, /memory parent note/);
+  await review.runNow('parent');
+  await settle(review);
+  assert.equal(children.length, 1);
+  assert.equal(prompt.suppressed, 0, 'warm must not suppress the runtime context');
+  assert.deepEqual(prompt.sections, [], 'warm must not add the review system section');
+  assert.equal(render(children[0]), frozen, 'the child must reuse the parent frozen block');
+  assert.equal(reads, 2, 'adoption must not re-render the store');
+  assert.ok(JSON.stringify(created[0].seed).includes('short'), 'warm seed must stay literal');
+  assert.deepEqual(setup.register, [], 'warm must not register a scoped memory or skill tool');
+  assert.deepEqual(setup.restrict, [], 'warm must not restrict the parent tool surface');
+  assert.equal(setup.guard.length, 1, 'warm must gate dispatch through exactly one guard');
+});
+
+test('warm child adopts the session route and the parent output budget', async t => {
+  const { review, session, created, selections } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.deepEqual(created[0].agentOptions, { provider:'session-provider', model:'session-model',
+    reasoningEffort:'high', maxTokens:16000 });
+  assert.deepEqual(selections, [{ provider:'session-provider', model:'session-model', reasoningEffort:'high' }]);
+  assert.deepEqual(record.model, { provider:'session-provider', model:'session-model' });
   assert.equal(record.status, 'ok');
-  assert.deepEqual(record.applied, { memoryAdded: 1 });
-  assert.deepEqual(record.staged, {});
-  assert.equal(record.model.provider, 'fake');
-  assert.match(await readFile(join(h.root, 'MEMORY.md'), 'utf8'), /Build uses pnpm\./);
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].purpose, 'memory-review');
-  assert.equal(h.calls[0].messages[0].content[0].type, 'text');
 });
 
-test('route change aborts active work and invalidates a queued turn even after reverting', async (t) => {
-  const h = await harness(t);
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  h.llm.stream = async function* (options) {
-    h.calls.push(options);
-    started.resolve(options.signal);
-    await release.promise;
-    yield* chunkStream(analysis([{ target: 'memory', action: 'add', content: 'Do not publish after cancellation.' }]));
-  };
-  h.emit(1, 'Synthetic evidence for the original explicitly selected review route.', undefined);
-  await h.review.runNow();
-  const signal = await started.promise;
-  try {
-    h.emit(2, 'Synthetic evidence admitted before the route change.', undefined, 'completed', 10);
-    await h.review.runNow();
-    h.config.reviewModel = 'changed';
-    h.review.configChanged?.();
-    h.config.reviewModel = 'fixture';
-    h.review.configChanged?.();
-    assert.equal(signal.aborted, true);
-  } finally {
-    release.resolve();
-  }
-  await h.settled();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.store.read('memory').text, '');
+test('warm child follows the recorded session route instead of default agent options', async t => {
+  const { review, session, created, selections } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' });
+  session('parent', {}, {
+    selection: { provider:'recorded-provider', model:'recorded-model', reasoningEffort:'high' },
+    options: { provider:'default-provider', model:'default-model', reasoningEffort:'low', maxTokens:999 },
+    headerConfig: { provider:'recorded-provider', model:'recorded-model', reasoningEffort:'high', maxTokens:4242 },
+  }).turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.deepEqual(created[0].agentOptions, { provider:'recorded-provider', model:'recorded-model',
+    reasoningEffort:'high', maxTokens:4242 });
+  assert.deepEqual(selections, [{ provider:'recorded-provider', model:'recorded-model', reasoningEffort:'high' }]);
+  assert.deepEqual(record.model, { provider:'recorded-provider', model:'recorded-model' });
 });
 
-test('review omits an unadvertised reasoning effort and logs a stable warning', async (t) => {
-  const h = await harness(t, { reviewReasoningEffort: 'unlisted' });
-  h.llm.resolveModelInfo = async (provider, model) => {
-    assert.deepEqual([provider, model], ['fake', 'fixture']);
-    return { reasoning: { efforts: [{ id: 'supported' }] } };
-  };
-  h.emit(1, 'Synthetic human evidence for the reasoning override case.', undefined);
-  await runAnalysis(h, analysis([]));
-  assert.equal(h.calls.length, 1);
-  assert.equal(Object.hasOwn(h.calls[0], 'reasoningEffort'), false);
-  assert.match(h.warnings.join('\n'), /UNSUPPORTED_REASONING_EFFORT/);
-  assert.doesNotMatch(h.warnings.join('\n'), /unlisted/);
+test('warm child omits maxTokens when the parent request and options have none', async t => {
+  const { review, session, created } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' });
+  session('parent', {}, {
+    options: { provider:'session-provider', model:'session-model', reasoningEffort:'high' },
+    headerConfig: { provider:'session-provider', model:'session-model', reasoningEffort:'high' },
+  }).turn(1);
+  await review.runNow('parent');
+  await settle(review);
+  assert.deepEqual(created[0].agentOptions, { provider:'session-provider', model:'session-model', reasoningEffort:'high' });
 });
 
-test('review sends the exact reasoning effort advertised by the selected model', async (t) => {
-  const h = await harness(t, { reviewReasoningEffort: 'supported' });
-  h.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'supported' }] } });
-  h.emit(1, 'Synthetic human evidence for a supported reasoning override.', undefined);
-  await runAnalysis(h, analysis([]));
-  assert.equal(h.calls[0].reasoningEffort, 'supported');
-  assert.deepEqual(h.warnings, []);
+test('safe child keeps the configured route and output budget', async t => {
+  const { review, session, created } = harness(t, { reviewMaxOutputTokens:1234 });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await settle(review);
+  assert.deepEqual(created[0].agentOptions, { provider:'fixed-provider', model:'fixed-model', maxTokens:1234 });
 });
 
-test('a rate-limited route delays later jobs up to ten minutes without replaying the failed job', async (t) => {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
-  const h = await harness(t);
-  async function waitForSettled(count) {
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (h.review.status().recent.length === count && !h.review.status().active) return;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    assert.fail(`expected ${count} settled jobs`);
-  }
-  h.llm.stream = options => {
-    h.calls.push(options);
-    if (h.calls.length !== 1) return chunkStream(analysis([]));
-    return (async function* () {
-      yield { type: 'finish', reason: { kind: 'error', failure: {
-        code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 45 * 60_000, message: 'fake provider limit',
-      } } };
-    })();
-  };
-  h.emit(1, 'Synthetic human evidence for the first review.', undefined);
-  await h.review.runNow(h.session.id);
-  await waitForSettled(1);
-  assert.equal(h.logs[0].error, 'RATE_LIMIT');
-  h.emit(2, 'Synthetic human evidence for the later review.', undefined);
-  await h.review.runNow(h.session.id);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.calls.length, 1, 'paused route sent a second request');
-  t.mock.timers.tick(599999);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.calls.length, 1, 'paused route woke too early');
-  t.mock.timers.tick(1);
-  await waitForSettled(2);
-  assert.deepEqual(h.logs.map(({ turn, status }) => [turn, status]), [[1, 'failed'], [2, 'skipped']]);
-  assert.match(h.calls[1].messages[0].content[0].text, /later review/);
-});
-
-test('review stages corrections and never writes them before approval', async (t) => {
-  const h = await harness(t);
-  await h.store.commit('memory', 'Integration timeouts are 10 seconds.', EMPTY_REVISION);
-  h.emit(1, 'Synthetic human evidence: integration timeouts changed to 30 seconds now.', 'Assistant notes '.repeat(12));
-  const record = await runAnalysis(h, analysis([{ target: 'memory', action: 'patch', old_text: '10 seconds', content: '30 seconds' }]));
+test('a warm cache hit records its cache read tokens without retrying', async t => {
+  const notifications = { records: [], async append(record) { this.records.push(record); }, async publish() {} };
+  const { review, session, created } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, {
+    notifications,
+    usage: [{ inputTokens: 9, outputTokens: 4, cacheReadTokens: 77, cacheWriteTokens: 0 }],
+  });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.equal(created.length, 1, 'a cache hit must not spawn an extra provider call');
+  assert.equal(record.cacheReadTokens, 77);
+  assert.equal(record.cacheMiss, false);
   assert.equal(record.status, 'ok');
-  assert.deepEqual(record.staged, { memoryBatches: 1 });
-  assert.deepEqual(record.applied, {});
-  assert.equal(h.staged.length, 1);
-  assert.equal(h.staged[0].source, 'review');
-  assert.equal(h.staged[0].target, 'memory');
-  assert.equal(await readFile(join(h.root, 'MEMORY.md'), 'utf8'), 'Integration timeouts are 10 seconds.\n');
+  assert.equal(notifications.records.length, 1);
+  assert.equal(notifications.records[0].cacheReadTokens, 77);
+  assert.equal(notifications.records[0].cacheMiss, false);
 });
 
-test('turns without enough human evidence never reach the model and log a skip', async (t) => {
-  const h = await harness(t, { reviewMinChars: 500 });
-  h.emit(1, undefined, 'Only assistant text here '.repeat(10));
-  h.emit(2, 'too short', undefined);
-  await h.review.runNow(h.session.id);
-  const record = await h.settled();
-  assert.equal(h.calls.length, 0);
-  assert.equal(record.status, 'skipped');
-  assert.equal(record.summary, 'nothing durable');
-  assert.equal(await readFile(join(h.root, 'MEMORY.md'), 'utf8').catch(() => null), null);
+test('a warm cache miss settles with cacheMiss true and never retries or falls back', async t => {
+  const notifications = { records: [], async append(record) { this.records.push(record); }, async publish() {} };
+  const warnings = [];
+  const { review, session, created } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, {
+    notifications,
+    usage: [{ inputTokens: 9, outputTokens: 4 }],
+    logger: { warn: message => warnings.push(message) },
+  });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.equal(created.length, 1, 'a cache miss must not retry the provider');
+  assert.equal(record.cacheReadTokens, 0);
+  assert.equal(record.cacheMiss, true);
+  assert.equal(record.status, 'ok', 'a cache miss is not a review failure');
+  assert.equal(record.error, null);
+  assert.equal(notifications.records[0].cacheMiss, true);
+  assert.deepEqual(warnings, ['dsh-memory review: CACHE_MISS']);
 });
 
-test('invalid model JSON is retried once with a correction, then fails without writing', async (t) => {
-  const h = await harness(t);
-  await h.store.commit('memory', 'Unchanged synthetic entry.', EMPTY_REVISION);
-  h.emit(1, 'Synthetic human evidence that is long enough to be reviewed here.', 'Assistant '.repeat(10));
-  const record = await runAnalysis(h, 'not json at all');
-  assert.equal(h.calls.length, 2);
-  assert.match(h.calls[1].messages[0].content[0].text, /<correction>/);
-  assert.equal(record.status, 'failed');
-  assert.match(record.error, /^[A-Z_]+$/);
-  assert.equal(await readFile(join(h.root, 'MEMORY.md'), 'utf8'), 'Unchanged synthetic entry.\n');
+test('a warm run records the first child request so later cache reads cannot hide a miss', async t => {
+  const notifications = { records: [], async append(record) { this.records.push(record); }, async publish() {} };
+  const { review, session, created } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, {
+    notifications,
+    usage: [{ inputTokens: 9, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 900 },
+      { inputTokens: 9, outputTokens: 4, cacheReadTokens: 800, cacheWriteTokens: 0 }],
+  });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.equal(created.length, 1, 'the whole review stays a single child');
+  assert.equal(record.cacheReadTokens, 0, 'a later step reading earlier writes is not a parent-prefix hit');
+  assert.equal(record.cacheMiss, true);
+  assert.equal(record.status, 'ok');
+  assert.equal(notifications.records[0].cacheMiss, true);
 });
 
-test('review stays off by default and skips when nothing is durable', async (t) => {
-  const off = await harness(t, { reviewEnabled: false });
-  off.emit(1, 'Synthetic evidence that should never reach a model at all.', undefined);
-  await assert.rejects(off.review.runNow(off.session.id), { code: 'memory/review-disabled' });
-  assert.equal(off.calls.length, 0);
-  const h = await harness(t);
-  h.emit(1, 'Synthetic human evidence for a turn with no durable outcome.', 'Assistant '.repeat(10));
-  const record = await runAnalysis(h, analysis([]));
-  assert.equal(record.status, 'skipped');
-  assert.equal(await readFile(join(h.root, 'MEMORY.md'), 'utf8').catch(() => null), null);
+test('safe runs record zeroed cache fields and no miss', async t => {
+  const notifications = { records: [], async append(record) { this.records.push(record); }, async publish() {} };
+  const { review, session } = harness(t, {}, { notifications,
+    usage: [{ inputTokens: 9, outputTokens: 4, cacheReadTokens: 77 }] });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.equal(record.cacheReadTokens, 0);
+  assert.equal(record.cacheMiss, false);
+  assert.equal(notifications.records[0].cacheReadTokens, 0);
+  assert.equal(notifications.records[0].cacheMiss, false);
+});
+
+test('warm review prompt drives skill_manage actions while the safe prompt is unchanged', async t => {
+  const warmRun = harness(t, { reviewRoute:'session', reviewCache:'warm', reviewSkillsEnabled:true,
+    reviewConsentVersion:'full-transcript-warm-v1' });
+  warmRun.session('parent').turn(1);
+  await warmRun.review.runNow('parent');
+  await settle(warmRun.review);
+  const warmText = warmRun.children[0].prompts[0].content[0].text;
+  assert.match(warmText, /skill_manage/);
+  for (const action of ['read', 'create', 'update']) assert.match(warmText, new RegExp(`"${action}"`));
+  assert.match(warmText, /staged for owner approval/);
+  assert.match(warmText, /Nothing to save/);
+  assert.match(warmText, /Tool budget: 8; step budget: 12/);
+  assert.match(warmText, /Current memory and usage: /);
+  assert.match(warmText, /Skill catalog: /);
+  assert.ok(!warmText.includes('memory:review'), 'warm must not reintroduce the review system section');
+  assert.ok(!warmText.includes('Use skill tools only'), 'warm must not name the safe scoped skill tools');
+
+  const safeRun = harness(t, { reviewSkillsEnabled:true });
+  safeRun.session('parent').turn(1);
+  await safeRun.review.runNow('parent');
+  await settle(safeRun.review);
+  const safeText = safeRun.children[0].prompts[0].content[0].text;
+  assert.match(safeText, /Use skill tools only for reusable procedures/);
+  assert.ok(!safeText.includes('skill_manage'), 'safe must not name the warm global skill tool');
+  assert.match(safeText, /Nothing to save/);
+});
+
+test('warm consent and the session route gate the warm run path', async t => {
+  const safeConsent = harness(t, { reviewRoute:'session', reviewCache:'warm', reviewConsentVersion:'full-transcript-v1' });
+  safeConsent.session('parent').turn(1);
+  assert.equal(safeConsent.review.status().enabled, false);
+  await assert.rejects(safeConsent.review.runNow('parent'), { code:'memory/review-disabled' });
+
+  const fixedWarm = harness(t, { reviewRoute:'fixed', reviewCache:'warm', reviewConsentVersion:'full-transcript-warm-v1' });
+  fixedWarm.session('parent').turn(1);
+  assert.equal(fixedWarm.review.status().enabled, false, 'fixed warm stays ineligible at admission');
+  assert.equal(fixedWarm.created.length, 0);
+});
+
+test('safe setup keeps runtime-context suppression and the review system section', async t => {
+  const { review, session, prompt, setup } = harness(t, { reviewRoute:'session' });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await settle(review);
+  assert.equal(prompt.suppressed, 1);
+  assert.deepEqual(prompt.sections.map(section => section.name), ['memory:review']);
+  assert.deepEqual({ order:prompt.sections[0].order, complete:prompt.sections[0].complete },
+    { order:0, complete:true });
+  assert.deepEqual(setup.register.map(tool => tool.name), ['memory']);
+  assert.deepEqual(setup.restrict, [{ allow: [] }]);
+});
+
+test('a review run claims the child provenance for its parent and releases it on dispose', async t => {
+  const sources = createReviewSources();
+  let childId;
+  let observed;
+  const { review, session } = harness(t, {}, {
+    sources,
+    async create(options) {
+      childId = options.sessionId;
+      const agent = { id:options.sessionId, session:{ id:options.sessionId, append() {} },
+        model:{ select() {} }, phase:{ kind:'idle' },
+        followup() {}, whenIdle: async () => { observed = sources.parentOf(childId); return { kind:'completed' }; },
+        cancel() {} };
+      await options.setup({ tools:{ restrict() {}, guard() {}, register() {} },
+        systemPrompt:{ section() {}, suppressRuntimeContext() {} }, on() {} }, agent);
+      return { agent, async dispose() {} };
+    },
+  });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await settle(review);
+  assert.equal(observed, 'parent', 'the child must be mapped while its tools can run');
+  assert.equal(sources.parentOf(childId), undefined, 'disposal must remove the mapping');
 });

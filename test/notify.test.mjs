@@ -7,7 +7,8 @@ import { createNotifications } from '../lib/host/notify.js';
 
 const record = (over = {}) => ({ ts:'2026-12-03T05:00:00.000Z', sessionId:'session-synthetic', turn:1,
   status:'ok', model:{provider:'fake',model:'fixture'}, durationMs:12, applied:{memoryAdded:1},
-  staged:{memoryBatches:0}, summary:'host counts only', error:null, ...over });
+  staged:{memoryBatches:0}, result:'memory', jobId:'review-fixture', route:'fixed', toolCalls:1, reason:null,
+  summary:'must-not-be-stored', error:null, ...over });
 
 async function fixture(t) {
   const created = await mkdtemp(join(tmpdir(),'dsh-memory-notify-'));
@@ -23,15 +24,38 @@ test('logs bounded structured records and refuses model free text', async (t) =>
   const recent = await notify.recent();
   assert.equal(recent.length, 2);
   assert.equal(recent[0].error, 'RATE_LIMIT');
+  assert.equal(recent[1].result, 'memory');
+  assert.equal(recent[1].jobId, 'review-fixture');
+  assert.equal(recent[1].toolCalls, 1);
   assert.equal(recent[1].model.provider, 'fake');
   const text = await readFile(join(created,'review.jsonl'),'utf8');
   assert.equal(text.trim().split('\n').length, 2);
-  assert.ok(!text.includes('digest'));
+  assert.ok(!text.includes('must-not-be-stored'));
   assert.equal((await stat(join(created,'review.jsonl'))).mode & 0o777, 0o600);
   for (const bad of [record({ status:'unknown' }), record({ error:'raw provider text' }),
+    record({ result:'other' }), record({ reason:'raw provider text' }), record({ toolCalls:-1 }),
     record({ turn:-1 }), record({ model:'fake' }), record({ ts:'yesterday' })]) {
     await assert.rejects(notify.append(bad), { code:'memory/io' });
   }
+});
+
+test('cache fields are bounded and legacy records without them still parse', async (t) => {
+  const { notify, created } = await fixture(t);
+  const saved = await notify.append(record({ cacheReadTokens:42, cacheMiss:true }));
+  assert.equal(saved.cacheReadTokens, 42);
+  assert.equal(saved.cacheMiss, true);
+  const zero = await notify.append(record({ turn:2, cacheReadTokens:0, cacheMiss:false }));
+  assert.equal(zero.cacheReadTokens, 0);
+  for (const bad of [record({ cacheReadTokens:-1 }), record({ cacheReadTokens:1.5 }),
+    record({ cacheReadTokens:'9' }), record({ cacheMiss:'yes' }), record({ cacheMiss:null })]) {
+    await assert.rejects(notify.append(bad), { code:'memory/io' });
+  }
+  const legacy = JSON.stringify(record({ turn:3 })) + '\n';
+  await writeFile(join(created,'review.jsonl'), legacy, { mode:0o600 });
+  const [old] = await notify.recent();
+  assert.equal(old.turn, 3);
+  assert.ok(!('cacheReadTokens' in old), 'legacy lines keep their original shape');
+  assert.ok(!('cacheMiss' in old), 'legacy lines keep their original shape');
 });
 
 test('notification sequence advances durably and honors the high-water mark', async (t) => {

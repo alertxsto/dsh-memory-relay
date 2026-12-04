@@ -3,4 +3,4 @@
       name: '@alertxsto/dsh-memory-relay'
       config:
         reviewEnabled: false
-        reviewMode: manual
+        reviewMode: automatic
