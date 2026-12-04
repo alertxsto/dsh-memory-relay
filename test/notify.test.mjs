@@ -46,14 +46,17 @@ test('cache fields are bounded and legacy records without them still parse', asy
   assert.equal(saved.cacheMiss, true);
   const zero = await notify.append(record({ turn:2, cacheReadTokens:0, cacheMiss:false }));
   assert.equal(zero.cacheReadTokens, 0);
+  const bounded = await notify.append(record({ turn:3, cacheReadTokens:1_000_000, cacheMiss:false }));
+  assert.equal(bounded.cacheReadTokens, 1_000_000);
   for (const bad of [record({ cacheReadTokens:-1 }), record({ cacheReadTokens:1.5 }),
-    record({ cacheReadTokens:'9' }), record({ cacheMiss:'yes' }), record({ cacheMiss:null })]) {
+    record({ cacheReadTokens:'9' }), record({ cacheReadTokens:1_000_001 }),
+    record({ cacheMiss:'yes' }), record({ cacheMiss:null })]) {
     await assert.rejects(notify.append(bad), { code:'memory/io' });
   }
-  const legacy = JSON.stringify(record({ turn:3 })) + '\n';
+  const legacy = JSON.stringify(record({ turn:4 })) + '\n';
   await writeFile(join(created,'review.jsonl'), legacy, { mode:0o600 });
   const [old] = await notify.recent();
-  assert.equal(old.turn, 3);
+  assert.equal(old.turn, 4);
   assert.ok(!('cacheReadTokens' in old), 'legacy lines keep their original shape');
   assert.ok(!('cacheMiss' in old), 'legacy lines keep their original shape');
 });

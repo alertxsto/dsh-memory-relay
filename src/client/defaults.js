@@ -36,9 +36,35 @@ export const DEFAULTS = Object.freeze({
 
 export const REVIEW_CONSENT_SAFE = 'full-transcript-v1';
 export const REVIEW_CONSENT_WARM = 'full-transcript-warm-v1';
-/** Kept as an alias for the safe version. */
-export const REVIEW_CONSENT_VERSION = REVIEW_CONSENT_SAFE;
 export const reviewConsentVersion = (cache) => cache === 'warm' ? REVIEW_CONSENT_WARM : REVIEW_CONSENT_SAFE;
+
+/**
+ * Consent bookkeeping for one Review-tab save. `needsConsent` gates the save on
+ * the checkbox; `writeVersion` says whether the matching version must be
+ * persisted even when no prompt is needed. A warm -> safe downgrade with review
+ * off is exactly that case: refuse to leave a warm version on a safe config.
+ * @param {Record<string, unknown>} draft
+ * @param {Record<string, unknown>} saved
+ */
+export function reviewConsentPlan(draft = {}, saved = {}) {
+  const version = reviewConsentVersion(draft.reviewCache);
+  const current = (saved.reviewConsentVersion ?? '') === version;
+  const provider = stringValue(draft.reviewProvider, '').trim();
+  const model = stringValue(draft.reviewModel, '').trim();
+  const savedProvider = stringValue(saved.reviewProvider, '').trim();
+  const savedModel = stringValue(saved.reviewModel, '').trim();
+  const enabled = draft.reviewEnabled === true;
+  const savedAdmitted = savedReviewRoute(saved).reviewEnabled;
+  const fixed = draft.reviewRoute === 'fixed';
+  const changed = draft.reviewCache !== saved.reviewCache;
+  const needsConsent = (enabled || draft.reviewCache === 'warm')
+    && (!current
+      || changed
+      || draft.reviewRoute !== saved.reviewRoute
+      || (enabled && !savedAdmitted)
+      || (fixed && (provider !== savedProvider || model !== savedModel)));
+  return { version, needsConsent, writeVersion: needsConsent || (changed && !enabled) };
+}
 
 /**
  * Cache choices for the Review tab. Warm requires the session route because a
@@ -181,10 +207,14 @@ export function projectReview(value) {
  */
 export function savedReviewRoute(value) {
   const reviewCache = enumValue(value?.reviewCache, ['safe', 'warm'], DEFAULTS.reviewCache);
+  const reviewRoute = enumValue(value?.reviewRoute, ['session', 'fixed'], DEFAULTS.reviewRoute);
   return {
-    reviewEnabled: value?.reviewEnabled === true && value?.reviewConsentVersion === reviewConsentVersion(reviewCache),
+    // Mirrors Host `reviewAdmitted`: a warm review cannot run on a fixed route,
+    // and the stored consent version must match the saved cache mode.
+    reviewEnabled: value?.reviewEnabled === true && !(reviewCache === 'warm' && reviewRoute === 'fixed')
+      && value?.reviewConsentVersion === reviewConsentVersion(reviewCache),
     reviewCache,
-    reviewRoute: enumValue(value?.reviewRoute, ['session', 'fixed'], DEFAULTS.reviewRoute),
+    reviewRoute,
     reviewMode: enumValue(value?.reviewMode, ['manual', 'automatic'], DEFAULTS.reviewMode),
     reviewProvider: stringValue(value?.reviewProvider, DEFAULTS.reviewProvider).trim(),
     reviewModel: stringValue(value?.reviewModel, DEFAULTS.reviewModel).trim(),

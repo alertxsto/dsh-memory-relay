@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createMemoryApi } from '../src/client/api.js';
-import { projectReview, rebaseConfigDraft, savedReviewRoute } from '../src/client/defaults.js';
+import { projectReview, rebaseConfigDraft, reviewConsentPlan, savedReviewRoute } from '../src/client/defaults.js';
 import * as defaultsModule from '../src/client/defaults.js';
 import { reviewTotals } from '../src/client/format.js';
 
@@ -80,9 +80,45 @@ test('saved review admits each cache mode only with its own consent version', ()
   assert.equal(savedReviewRoute({ ...base, reviewCache: 'safe', reviewConsentVersion: 'full-transcript-v1' }).reviewEnabled, true);
 });
 
-test('release metadata and locales advertise the warm-cache version', async () => {
+test('saved review mirrors host admission for warm on a fixed route', () => {
+  const base = {
+    reviewEnabled: true, reviewRoute: 'fixed', reviewRouteChosen: true, reviewProvider: 'p', reviewModel: 'm',
+    reviewCache: 'warm', reviewConsentVersion: 'full-transcript-warm-v1',
+  };
+  assert.equal(savedReviewRoute(base).reviewEnabled, false, 'host reviewAdmitted refuses warm on fixed');
+  assert.equal(savedReviewRoute({ ...base, reviewRoute: 'session' }).reviewEnabled, true);
+  assert.equal(savedReviewRoute({ ...base, reviewRoute: 'session', reviewConsentVersion: 'full-transcript-v1' }).reviewEnabled, false,
+    'a safe consent must not admit warm');
+  assert.equal(savedReviewRoute({ ...base, reviewRoute: 'session', reviewCache: 'safe' }).reviewEnabled, false,
+    'a warm consent must not admit safe');
+});
+
+test('a cache downgrade with review off persists the matching consent version', () => {
+  const saved = { reviewEnabled: false, reviewRoute: 'session', reviewRouteChosen: true,
+    reviewCache: 'warm', reviewConsentVersion: 'full-transcript-warm-v1' };
+  const draft = { reviewEnabled: false, reviewRoute: 'session', reviewCache: 'safe',
+    reviewProvider: '', reviewModel: '' };
+  const plan = reviewConsentPlan(draft, saved);
+  assert.equal(plan.version, 'full-transcript-v1');
+  assert.equal(plan.needsConsent, false, 'reducing exposure must not demand a new consent prompt');
+  assert.equal(plan.writeVersion, true, 'the stored version must match the new cache mode');
+  const unchanged = reviewConsentPlan({ ...draft, reviewCache: 'warm', reviewConsentVersion: 'x' }, saved);
+  assert.equal(unchanged.writeVersion, false);
+  const enabling = reviewConsentPlan({ ...draft, reviewEnabled: true, reviewCache: 'warm' },
+    { ...saved, reviewCache: 'safe', reviewConsentVersion: 'full-transcript-v1' });
+  assert.equal(enabling.needsConsent, true, 'enabling warm still requires consent');
+  assert.equal(enabling.writeVersion, true);
+});
+
+test('the dead safe-consent alias is gone', () => {
+  assert.equal('REVIEW_CONSENT_VERSION' in defaultsModule, false);
+  assert.equal(defaultsModule.REVIEW_CONSENT_SAFE, 'full-transcript-v1');
+  assert.equal(defaultsModule.REVIEW_CONSENT_WARM, 'full-transcript-warm-v1');
+});
+
+test('release metadata and locales advertise the tidy version', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.2');
+  assert.equal(pkg.version, '1.0.3');
   const en = JSON.parse(await readFile(new URL('../locale/en.json', import.meta.url), 'utf8'));
   const zh = JSON.parse(await readFile(new URL('../locale/zh.json', import.meta.url), 'utf8'));
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());

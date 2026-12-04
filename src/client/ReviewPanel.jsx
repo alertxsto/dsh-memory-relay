@@ -9,7 +9,7 @@ import { useEffect, useId, useState } from 'react';
 import { errorText } from './api.js';
 import {
   BOUNDS, FIELD_LABELS, cacheChoices, configGate, inBounds, parseExcludedIds, parseInteger, projectReview,
-  reviewConsentVersion, savedReviewRoute,
+  reviewConsentPlan, savedReviewRoute,
 } from './defaults.js';
 import { formatDateTime, formatNumber, relativeTime, reviewTotals } from './format.js';
 import { useConfigDraft } from './hooks.js';
@@ -203,16 +203,9 @@ export function ReviewPanel({ t, api, form, formSnapshot, state }) {
   }
   if (draft.reviewNotify !== base.reviewNotify) addOp('reviewNotify', draft.reviewNotify);
 
-  const consentVersion = reviewConsentVersion(draft.reviewCache);
-  const consentCurrent = (formSnapshot.value.reviewConsentVersion ?? '') === consentVersion;
-  const needsConsent = (draft.reviewEnabled || draft.reviewCache === 'warm')
-    && (!consentCurrent
-      || draft.reviewCache !== route.reviewCache
-      || draft.reviewRoute !== route.reviewRoute
-      || (draft.reviewEnabled && !route.reviewEnabled)
-      || (fixed && (provider !== route.reviewProvider || model !== route.reviewModel)));
+  const { needsConsent, writeVersion, version: consentVersion } = reviewConsentPlan(draft, formSnapshot.value);
   const consentKey = JSON.stringify([draft.reviewCache, draft.reviewRoute, fixed ? provider : '', fixed ? model : '']);
-  if (needsConsent) addOp('reviewConsentVersion', consentVersion);
+  if (writeVersion) addOp('reviewConsentVersion', consentVersion);
   const consentOk = !needsConsent || consentFor === consentKey;
   const invalid = Object.keys(errors).length > 0;
   const dirty = ops.length > 0;

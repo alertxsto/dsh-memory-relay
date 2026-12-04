@@ -61,10 +61,11 @@ async function check({ request, http, scratch, memoryRoot }) {
   ] });
   await start(id);
   const record = await settled(id, 1);
-  assert.equal(record.status, 'ok', JSON.stringify(record));
+  assert.equal(record.status, 'partial', 'the refused third proposal is recorded as a stable failure');
   assert.equal(record.result, 'memory+skill');
   assert.equal(record.route, 'session');
-  assert.equal(record.error, null);
+  assert.equal(record.error, 'PROPOSAL_LIMIT');
+  assert.equal(record.reason, null);
   assert.deepEqual(record.applied, {});
   assert.equal(record.staged.memoryBatches, 1);
   assert.equal(record.staged.skillCreates, 2);
@@ -145,6 +146,8 @@ async function check({ request, http, scratch, memoryRoot }) {
   assert.ok(warmRecord);
   assert.equal(warmRecord.cacheMiss, false);
   assert.ok(warmRecord.cacheReadTokens > 0);
+  assert.equal(warmRecord.status, 'partial');
+  assert.equal(warmRecord.error, 'PROPOSAL_LIMIT');
   assert.equal(warmLog.some(row => JSON.stringify(row).includes(fact)), false, 'review.jsonl must not carry transcript text');
 
   // --- Scenario 2: drifted parent state is a cache miss, never a retry.
@@ -169,7 +172,7 @@ async function check({ request, http, scratch, memoryRoot }) {
   assert.equal(drift.captured[0].cache.found, true);
   assert.equal(drift.captured[0].cache.system, false);
   assert.equal(drift.captured[0].cache.hit, false);
-  console.log('Warm review reused the exact parent system/tools/message prefix, recorded a cache hit, and staged memory+skill; a drifted prefix recorded cacheMiss without a retry.');
+  console.log('Warm review reused the exact parent system/tools/message prefix, recorded a cache hit, staged memory+skill, and recorded the refused third proposal as partial; a drifted prefix recorded cacheMiss without a retry.');
 }
 
 try {

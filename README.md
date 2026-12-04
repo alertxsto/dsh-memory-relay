@@ -1,4 +1,4 @@
-# DSH Memory Relay
+# DSH Memory Relay 1.0.3
 
 Persistent, file-backed memory for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`), plus an optional background review that can propose memory corrections and skills for your approval.
 
@@ -21,7 +21,7 @@ Not yet published to npm. Install from the GitHub release tarball, or build a lo
 
 ```sh
 dsh --profile memory-try --from-default-profile web --dump-config
-dsh plugin --profile memory-try add https://github.com/alertxsto/dsh-memory-relay/releases/download/v1.0.2/alertxsto-dsh-memory-relay-1.0.2.tgz
+dsh plugin --profile memory-try add https://github.com/alertxsto/dsh-memory-relay/releases/download/v1.0.3/alertxsto-dsh-memory-relay-1.0.3.tgz
 dsh --profile memory-try --host 127.0.0.1 --port 0 --no-open
 ```
 
@@ -31,7 +31,7 @@ To install from source instead:
 npm install && npm run build
 mkdir -p .scratch/pack
 npm_config_cache=.scratch/npm-cache npm pack --pack-destination .scratch/pack
-dsh plugin --profile memory-try add "file:$PWD/.scratch/pack/alertxsto-dsh-memory-relay-1.0.2.tgz"
+dsh plugin --profile memory-try add "file:$PWD/.scratch/pack/alertxsto-dsh-memory-relay-1.0.3.tgz"
 ```
 
 Open the loopback URL the first block prints, enable **DSH Memory Relay** under **Settings → Plugins**, then open **Settings → Memory**.
@@ -101,7 +101,7 @@ Review runs outside the conversation, after a completed turn, and never inside t
 - **Safe** cache (default) keeps the redacted seed, review-scoped tools, `full-transcript-v1` consent, and a cold cache. **Warm** cache is opt-in, session-route only, and keeps the parent's system prompt, full `tools[]`, and literal transcript through the completed turn, so the provider can reuse its cached prefix.
 - Warm mode requires the explicit `full-transcript-warm-v1` consent. It sends attachments, system/developer text, and any secret that passes the scanner; switching between safe and warm requires fresh consent and cancels jobs admitted on the previous mode.
 - A review applies **add-only** memory changes directly when `writeApproval` is off. Corrections, removals, and every skill proposal are staged. Safe mode uses review-scoped skill tools; warm mode uses the global `skill_manage` tool (visible only while review is enabled) and stages create/update proposals. Both modes cap a review at two skill proposals.
-- `review.jsonl` records session IDs, route, durations, counts, and `cacheReadTokens`/`cacheMiss` — never free text. Warm records a miss (`cacheMiss: true`) with the normal `ok`/`partial` status when the provider reports no cached prefix; there is no retry or fallback.
+- `review.jsonl` records session IDs, route, durations, counts, and `cacheReadTokens`/`cacheMiss` — never free text. A warm run records a miss (`cacheMiss: true`) only when the first provider request was actually sampled and the provider reported no cached prefix; a run that never issued a request records no miss. There is no retry or fallback.
 - Recent review rows show the warm cache read count, or a cache-miss label; safe rows carry no cache badge. The same `cacheReadTokens`/`cacheMiss` values are available from the owner state route.
 - Warm only starts for a live root session with a completed turn, and it starts cleanly for sessions created after the plugin (and its global `skill_manage` tool) is loaded. A parent whose tool surface or system prompt has drifted yields a cache miss, not a fallback.
 - The security scanner and redaction are heuristic. They reduce obvious secrets; they are not a guarantee.
@@ -123,7 +123,7 @@ By default nothing leaves your machine except the prompts your own sessions alre
 - Only cooperating in-process writers are serialized. An external editor or another DSH instance can change files; the plugin reports a conflict instead of overwriting.
 - If a rename succeeds but the following directory sync fails, storage reports an ambiguous durability failure. Reconcile, do not blindly retry.
 - The scanner is heuristic, not a sandbox.
-- Review history and eligible turns are process-local. Warm cache reuse depends on the provider reporting cache usage; an unreported prefix is recorded as `cacheMiss` and is not retried. Toast detail is not verified; Windows file replacement is not verified.
+- Review history and eligible turns are process-local. Warm cache reuse depends on the provider reporting cache usage; a sampled first request whose prefix was not reported as cached is recorded as `cacheMiss` and is not retried. A run that never issued its first request is not labelled a miss. Toast detail is not verified; Windows file replacement is not verified.
 - Tests and acceptance use disposable homes on loopback only; they never modify the active profile.
 
 See [docs/DETAIL.md](docs/DETAIL.md) for behavior, privacy, and known gaps, and [docs/DELIVERY.md](docs/DELIVERY.md) for the latest test evidence and unverified surfaces.

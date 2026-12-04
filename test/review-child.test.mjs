@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareSeed } from '../lib/host/review/seed.js';
 import { runChild } from '../lib/host/review/child.js';
-import { adoptSnapshot, createPromptRenderer } from '../lib/host/prompt.js';
+import { adoptSnapshot, createPromptRenderer, SNAPSHOT_UNAVAILABLE } from '../lib/host/prompt.js';
+import { WARM_SKILLS_DISABLED } from '../lib/host/review/prompt.js';
 
 const event = (seq, type, data) => ({ seq, type, data, time: 0 });
 
@@ -101,6 +102,27 @@ test('prompt adoption freezes the parent memory block onto the review child', as
   assert.equal(render(child), frozen);
 });
 
+test('adoption never overwrites a frozen child and reports a missing parent snapshot once', async () => {
+  const store = { read(target) {
+    return { entries: [target + ' note'], usage: { chars: 10, limit: 400, percent: 2 } };
+  } };
+  const render = createPromptRenderer(store, ['memory', 'user']);
+  const parent = { id: 'parent' };
+  const child = { id: 'child' };
+  const parentBlock = render(parent);
+  store.read = () => ({ entries: ['Child-only note'], usage: { chars: 15, limit: 400, percent: 3 } });
+  const childBlock = render(child);
+  assert.notEqual(childBlock, parentBlock);
+  const frozenWarnings = [];
+  assert.equal(adoptSnapshot(parent, child, message => frozenWarnings.push(message)), false);
+  assert.equal(render(child), childBlock, 'an already-frozen child block must not be overwritten');
+  assert.deepEqual(frozenWarnings, [], 'a frozen child needs no warning');
+  const warnings = [];
+  const fresh = { id: 'fresh' };
+  assert.equal(adoptSnapshot({ id: 'unknown' }, fresh, message => warnings.push(message)), false);
+  assert.deepEqual(warnings, [SNAPSHOT_UNAVAILABLE]);
+});
+
 function childHarness({ whenIdle, signal, onStart, warm = false, job } = {}) {
   const calls = [];
   const handlers = new Map();
@@ -169,6 +191,22 @@ test('warm review keeps the inherited surface and gates dispatch through the gua
   assert.equal(calls.some(([name]) => name === 'restrict'), false, 'warm must not change the inherited tool surface');
   assert.deepEqual(calls.filter(([name]) => name !== 'followup'),
     [['approval/policy', { policy:'never' }], ['dispose']]);
+});
+
+test('warm review permits skill reads but refuses writes when skills are disabled', async () => {
+  const tally = { applied:{}, staged:{}, toolCalls:0, error:null };
+  const { options } = childHarness({
+    warm: true, job: { id:'review-1', maxSteps:1, maxToolCalls:5, skillsEnabled:false, tally },
+    whenIdle: async (handlers, agent) => {
+      const guard = handlers.get('guard');
+      assert.equal(guard({ agent, name:'skill_manage', arguments:{ action:'read' } }), undefined);
+      assert.equal(guard({ agent, name:'skill', arguments:{ name:'workflow' } }), undefined);
+      assert.equal(guard({ agent, name:'skill_manage', arguments:{ action:'create' } }), WARM_SKILLS_DISABLED);
+      assert.equal(guard({ agent, name:'skill_manage', arguments:{ action:'update' } }), WARM_SKILLS_DISABLED);
+      return { kind:'completed' };
+    },
+  });
+  await runChild(options);
 });
 
 test('warm review denies every dispatch after the deadline', async () => {

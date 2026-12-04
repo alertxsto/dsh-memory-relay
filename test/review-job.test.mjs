@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { createReview, failureCode } from '../lib/host/review/index.js';
-import { createPromptRenderer } from '../lib/host/prompt.js';
+import { MemoryError } from '../lib/core/errors.js';
+import { createPromptRenderer, SNAPSHOT_UNAVAILABLE } from '../lib/host/prompt.js';
 import { createReviewSources } from '../lib/host/tool.js';
 import { defaults } from '../lib/config.js';
 
@@ -31,6 +32,7 @@ function harness(t, overrides = {}, behavior = {}) {
           for (const usage of behavior.usage ?? []) {
             agent.emit(agent.session, { type: 'assistant/message', data: { usage } });
           }
+          behavior.observe?.();
           return state;
         },
         cancel() {},
@@ -53,7 +55,7 @@ function harness(t, overrides = {}, behavior = {}) {
     sources: behavior.sources,
     notifications: behavior.notifications,
     buildForkSeed: (events, boundary) => events.slice(0, boundary + 1), defineTool: definition => definition,
-    store: { read() { throw new Error('disabled'); } }, getConfig: () => config });
+    store: { read() { throw new Error('disabled'); } }, getConfig: behavior.getConfig ?? (() => config) });
   t.after(() => review.dispose());
 
   function session(id, header = {}, route = {}) {
@@ -128,6 +130,52 @@ test('route change aborts a pending create and keeps cadence due', async t => {
   await setImmediate();
   assert.equal(created[1].agentOptions.model, 'replacement');
   assert.equal(review.status().debug['route-changed'], 1);
+});
+
+test('a cache-mode change cancels a queued warm job before it runs', async t => {
+  const { review, config, session, created } = harness(t, { reviewMode:'automatic', reviewMemoryNudgeTurns:1,
+    reviewRoute:'session', reviewCache:'warm', reviewConsentVersion:'full-transcript-warm-v1' });
+  session('parent').turn(1);
+  config.reviewCache = 'safe';
+  config.reviewConsentVersion = 'full-transcript-v1';
+  review.configChanged();
+  assert.deepEqual(await settle(review), [], 'the queued job is dropped without a run');
+  assert.equal(created.length, 0, 'a job admitted warm must not run under safe');
+});
+
+test('a cache-mode change aborts an in-flight warm job', async t => {
+  const { review, config, session, created } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, { create: () => new Promise(() => {}) });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await setImmediate();
+  assert.equal(created.length, 1);
+  config.reviewCache = 'safe';
+  config.reviewConsentVersion = 'full-transcript-v1';
+  review.configChanged();
+  const [record] = await settle(review);
+  assert.equal(record.reason, 'CANCELLED');
+  assert.equal(review.status().active, false);
+});
+
+test('a config read failure before the run body settles instead of escaping drain', async t => {
+  let armed = false;
+  let armedCalls = 0;
+  const h = harness(t, { reviewMode:'automatic', reviewMemoryNudgeTurns:1 }, {
+    getConfig: () => {
+      if (armed && ++armedCalls === 2) throw new MemoryError('memory/invalid-config', 'Synthetic config failure.');
+      return h.config;
+    },
+  });
+  const parent = h.session('parent');
+  parent.turn(1);
+  armed = true;
+  const records = await settle(h.review);
+  assert.equal(records.length, 1, 'the failed run must still settle a record');
+  assert.equal(records[0].error, 'INVALID_CONFIG');
+  assert.equal(records[0].status, 'failed');
+  assert.equal(h.created.length, 0, 'a config failure must not retry or create a child');
+  assert.equal(h.review.status().active, false);
 });
 
 test('seed too large spends the due cadence without creating a child', async t => {
@@ -211,6 +259,16 @@ test('warm setup adopts the parent frozen memory block and keeps the parent prom
   assert.deepEqual(setup.register, [], 'warm must not register a scoped memory or skill tool');
   assert.deepEqual(setup.restrict, [], 'warm must not restrict the parent tool surface');
   assert.equal(setup.guard.length, 1, 'warm must gate dispatch through exactly one guard');
+});
+
+test('warm setup warns once when the parent has no frozen prompt block', async t => {
+  const warnings = [];
+  const { review, session } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, { logger: { warn: message => warnings.push(message) } });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await settle(review);
+  assert.deepEqual(warnings, [SNAPSHOT_UNAVAILABLE]);
 });
 
 test('warm child adopts the session route and the parent output budget', async t => {
@@ -299,7 +357,8 @@ test('a warm cache miss settles with cacheMiss true and never retries or falls b
   assert.equal(record.status, 'ok', 'a cache miss is not a review failure');
   assert.equal(record.error, null);
   assert.equal(notifications.records[0].cacheMiss, true);
-  assert.deepEqual(warnings, ['dsh-memory review: CACHE_MISS']);
+  assert.deepEqual(warnings, [SNAPSHOT_UNAVAILABLE,
+    `dsh-memory review: CACHE_MISS job=${record.jobId} session=parent turn=1`]);
 });
 
 test('a warm run records the first child request so later cache reads cannot hide a miss', async t => {
@@ -318,6 +377,26 @@ test('a warm run records the first child request so later cache reads cannot hid
   assert.equal(record.cacheMiss, true);
   assert.equal(record.status, 'ok');
   assert.equal(notifications.records[0].cacheMiss, true);
+});
+
+test('a warm run that never issues a provider request records no cache miss', async t => {
+  const notifications = { records: [], async append(record) { this.records.push(record); }, async publish() {} };
+  const warnings = [];
+  const { review, session, created } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, {
+    notifications,
+    logger: { warn: message => warnings.push(message) },
+    create: async () => { throw new Error('simulated create failure'); },
+  });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.equal(created.length, 1, 'the child creation was attempted');
+  assert.equal(record.error, 'CREATE_FAILED');
+  assert.equal(record.cacheReadTokens, 0);
+  assert.equal(record.cacheMiss, false, 'no sampled request means no cache miss evidence');
+  assert.deepEqual(warnings, [], 'an unsampled cache must not log CACHE_MISS');
+  assert.equal(notifications.records[0].cacheMiss, false);
 });
 
 test('safe runs record zeroed cache fields and no miss', async t => {
@@ -360,6 +439,19 @@ test('warm review prompt drives skill_manage actions while the safe prompt is un
   assert.match(safeText, /Nothing to save/);
 });
 
+test('warm prompt does not claim skill writes when skills are disabled', async t => {
+  const { review, session, children } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  await settle(review);
+  const text = children[0].prompts[0].content[0].text;
+  assert.match(text, /only reading an existing SKILL\.md/);
+  assert.match(text, /skill_manage action "read"/);
+  assert.doesNotMatch(text, /action "create"/, 'a disabled warm review must not advertise create');
+  assert.doesNotMatch(text, /action "update"/, 'a disabled warm review must not advertise update');
+});
+
 test('warm consent and the session route gate the warm run path', async t => {
   const safeConsent = harness(t, { reviewRoute:'session', reviewCache:'warm', reviewConsentVersion:'full-transcript-v1' });
   safeConsent.session('parent').turn(1);
@@ -383,6 +475,29 @@ test('safe setup keeps runtime-context suppression and the review system section
     { order:0, complete:true });
   assert.deepEqual(setup.register.map(tool => tool.name), ['memory']);
   assert.deepEqual(setup.restrict, [{ allow: [] }]);
+});
+
+test('a warm failed write settles partial with a stable error', async t => {
+  const notifications = { records: [], async append(record) { this.records.push(record); }, async publish() {} };
+  const sources = createReviewSources();
+  const { review, session } = harness(t, { reviewRoute:'session', reviewCache:'warm',
+    reviewConsentVersion:'full-transcript-warm-v1' }, {
+    notifications,
+    sources,
+    observe() {
+      sources.observeMemory('parent', { staged:true });
+      sources.observeFailure('parent', 'memory/blocked');
+    },
+  });
+  session('parent').turn(1);
+  await review.runNow('parent');
+  const [record] = await settle(review);
+  assert.equal(record.status, 'partial', 'a staged write plus a failed write is partial');
+  assert.equal(record.result, 'memory');
+  assert.equal(record.error, 'BLOCKED');
+  assert.equal(record.reason, null);
+  assert.equal(notifications.records[0].status, 'partial');
+  assert.equal(notifications.records[0].error, 'BLOCKED');
 });
 
 test('a review run claims the child provenance for its parent and releases it on dispose', async t => {

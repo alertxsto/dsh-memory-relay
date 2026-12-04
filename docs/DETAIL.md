@@ -1,4 +1,4 @@
-# DSH Memory Relay — details
+# DSH Memory Relay 1.0.3 — details
 
 DSH Memory Relay adds a bounded, owner-controlled memory to DSH: persistent profile and agent notes that are injected into new live sessions, an approval queue for proposed changes, optional self-improvement review, and optional skill proposals. The Settings surface lives under **Settings → Memory**.
 
@@ -20,7 +20,7 @@ The package ships:
 
 - `lib/index.js` — Host plugin.
 - `lib/client.js` — generated browser ModuleLoader artifact (do not edit; rebuild with the command in the README).
-- `locale/en.json`, `locale/zh.json` — identical key sets; `meta` drives the Plugin Manager row and points at this document.
+- `locale/en.json`, `locale/zh.json` — identical key sets (301/301); `meta` drives the Plugin Manager row and points at this document.
 - `icon.svg` — the plugin glyph.
 
 ## Settings surface
@@ -61,22 +61,22 @@ Approval matrix, exactly as implemented:
 
 ## Review opt-in and routing
 
-Review is **off by default** (version 1.0.2). Enable it in **Settings → Memory → Review**, choose a route, choose a cache mode, and accept the consent version that belongs to that mode. Consent saved for the old digest review, or for the other cache mode, does not enable the current mode.
+Review is **off by default** (version 1.0.3). Enable it in **Settings → Memory → Review**, choose a route, choose a cache mode, and accept the consent version that belongs to that mode. Consent saved for the old digest review, or for the other cache mode, does not enable the current mode.
 
-- **Session** uses the parent session's selected provider and model. **Fixed** uses the provider and model you enter. Each job pins its route; a route change cancels queued or active jobs on that route. There is no fallback.
+- **Session** uses the parent session's selected provider and model. **Fixed** uses the provider and model you enter. Each job pins its route and cache mode at admission; a route change cancels queued or active jobs on that route, and a cache-mode change cancels jobs admitted on the previous mode. There is no fallback.
 - **Manual** waits for **Run review now**. **Automatic** reviews after 10 completed human turns for memory and, when skills are enabled, 10 tool calls for skills. Both thresholds are configurable; zero disables that trigger. When both are due, one child handles both. Short turns count toward cadence.
 - Excluded sessions, child sessions, and in-progress turns are not seeded. Opt-out and exclusion cancel affected jobs; starting a new parent turn does not cancel a review already running from a completed prefix.
 - **Safe** (default) keeps the curated, redacted seed, review-scoped skill tools, and a cold cache. **Warm** is opt-in and only valid on the session route; it uses the literal `buildForkSeed` prefix, the parent system prompt and full `tools[]`, and the parent provider/model/reasoning/`maxTokens`, so the provider can reuse the parent's cached prefix.
-- Consent is versioned: `full-transcript-v1` for safe and `full-transcript-warm-v1` for warm. Warm consent covers the literal transcript, attachments, system/developer text, and any secret that passes the scanner. Switching cache mode requires fresh consent.
-- Warm child dispatch is narrowed by a guard to `memory`, `skill_manage`, and the read-only `skill` loader; every other inherited tool stays visible in the schema but is refused. The safe child keeps the scoped `memory`/`skill_*` tools. The global `skill_manage` tool is registered only while review is enabled and stages every create/update for owner approval.
-- Review corrections and skill writes are always proposals; memory additions apply only with the write gate off. A single review may stage at most two skill proposals in either cache mode. Pending identifies the parent session.
+- Consent is versioned: `full-transcript-v1` for safe and `full-transcript-warm-v1` for warm. Warm consent covers the literal transcript, attachments, system/developer text, and any secret that passes the scanner. Switching to warm, or switching cache mode while review is enabled, requires fresh consent; a warm → safe downgrade with review off stores the matching safe version instead of leaving a mismatched one.
+- Warm child dispatch is narrowed by a guard to `memory`, `skill_manage`, and the read-only `skill` loader; every other inherited tool stays visible in the schema but is refused. When skill proposals are disabled, `skill_manage` reads stay permitted but create/update are refused with the same rule the warm prompt states. The safe child keeps the scoped `memory`/`skill_*` tools. The global `skill_manage` tool is registered only while review is enabled and stages every create/update for owner approval.
+- Review corrections and skill writes are always proposals; memory additions apply only with the write gate off. A single review may stage at most two skill proposals in either cache mode. Pending identifies the parent session. A failed review write (scanner block, conflict, disabled target, proposal limit) is recorded with a stable error code, so a run with work and a failure settles `partial` rather than `ok`/`error:null` in both cache modes.
 - The panel shows eligible sessions, the cache choice and consent copy, read-only progress, and recent results. Recent warm rows show the cache read count or a miss label; safe rows do not. Reload clears in-process progress and counters; jobs are not resumed.
 
 ### Warm cache limits
 
 - Warm is for a live root session with a completed turn; it is not eligible on a fixed route and does not fall back to safe when a parent prefix no longer matches.
 - A parent session created before the plugin (and its global `skill_manage` tool) loaded has a different tool surface; warm reviews for that session miss the cache. Start a new session after enabling review for a clean warm run.
-- A provider that does not report cache usage produces `cacheReadTokens: 0`; the record then has `cacheMiss: true` and keeps its normal `ok`/`partial` result. There is no retry and no second review call.
+- A provider that does not report cache usage on the first child request produces `cacheReadTokens: 0`; that sampled record then has `cacheMiss: true` and keeps its normal `ok`/`partial`/`failed` result. A warm run that never issued its first request (no route, oversized seed, creation failure, cancellation) records `cacheReadTokens: 0` with `cacheMiss: false`, because there is no provider evidence either way. There is no retry and no second review call.
 - Warm cache reuse is scoped to the same provider/model prefix; it is not a cross-provider or cross-session guarantee.
 
 ## What leaves the Host
